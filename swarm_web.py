@@ -139,9 +139,9 @@ class LiveAgent(swarm.Agent):
         stage = re.match(r"STAGE: ([A-Z]+)", system)
         if care["brief"] and stage:
             system += " " + BRIEF.get(stage[1], "")
-        quick = stage and stage[1] in ("PITCH", "VOTE", "QUICK")
+        quick = stage and stage[1] in ("PITCH", "VOTE", "QUICK", "FOLLOWUPS")
         patient = stage and stage[1] in ("PITCH", "RECHECK")  # nobody waits for a late pitch, so keep trying
-        tries = 6 if patient else 1 if stage and stage[1] == "QUICK" else 3
+        tries = 6 if patient else 1 if stage and stage[1] in ("QUICK", "FOLLOWUPS") else 3
         data = {"model": self.model, self.token_param: 3000 if care["think"] or quick else 4000,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": user}]}
@@ -203,6 +203,10 @@ class FakeAgent(swarm.DemoAgent):
         reply = super().ask(system, user)
         if "STAGE: PITCH" in system:
             return "DIFFICULTY: 3\n" + reply
+        if "STAGE: FOLLOWUPS" in system:
+            return json.dumps({"questions": ["Can you explain the first part in more detail?",
+                                             "What is most likely to go wrong?",
+                                             "What should I do first?"]})
         if "STAGE: VOTE" in system:
             labels = re.findall(r"^Candidate (\w+):", user, re.M)
             return json.dumps({"scores": {c: {k: random.randint(1, 5) for k in CRITERIA}
@@ -220,10 +224,40 @@ def middle(numbers):
     return sorted(numbers)[len(numbers) // 2]
 
 
-def quick_answer(agents, task, run):
+def with_history(question, thread):
+    """Give the models the conversation so far, cut short to fit small free plans."""
+    if not thread:
+        return question
+    past = "\n\n".join(f"QUESTION: {x['q'][:400]}\nANSWER: {x['a'][:2600 if x is thread[-1] else 500]}"
+                       for x in thread[-3:])
+    return (f"{question}\n\n(This is a follow-up question. Answer only this question, using the "
+            f"conversation so far as background.)\n\nCONVERSATION SO FAR:\n{past}")
+
+
+def clean_thread(thread):
+    return [{"q": str(x["q"])[:2000], "a": str(x["a"])[:6000]} for x in (thread or [])[-3:]]
+
+
+def follow_ups(agent, task, final):
+    """Three questions the person may want to ask next. Never worth failing a run for."""
+    def check(d):
+        return [" ".join(str(q).split())[:140] for q in d["questions"] if str(q).strip()][:3]
+    try:
+        questions = check(swarm.parse_json(agent.ask(
+            "STAGE: FOLLOWUPS. Write 3 short follow-up questions this person may want to ask next. "
+            "Make each one specific to the answer and under 12 words: one that goes deeper, one "
+            "that tests a weak point, one on what to do next. Write them as the person would say "
+            'them. Reply only with JSON: {"questions": ["...", "...", "..."]}',
+            f"TASK: {task[:1500]}\n\nANSWER:\n{final[:3500]}")))
+        emit(type="followups", questions=questions)
+    except (swarm.AgentFailed, swarm.BudgetExceeded, ValueError, KeyError, TypeError):
+        pass
+
+
+def quick_answer(agents, question, thread, run):
     """Greetings and one-line questions don't need a team. Three agents look at the task and
     the first to reply decides: it answers directly, or says TEAM."""
-    if len(task) > 200:
+    if len(question) > 200:
         return None
     replies, change, begin = [], threading.Condition(), time.time()
     asked = random.sample(agents, min(3, len(agents)))
@@ -233,8 +267,11 @@ def quick_answer(agents, task, run):
             text = agent.ask(
                 "STAGE: QUICK. If this message is a greeting, small talk, or a simple question "
                 "that needs only a sentence or two and no calculation, comparison, plan, research "
-                "or judgement, reply to it directly in under 60 words. For anything else, or if "
-                "you are unsure, reply with only the word TEAM.", task).strip()
+                "or judgement, reply to it directly in under 60 words. "
+                + ("Also reply directly, in under 150 words, if it only asks to explain, shorten or "
+                   "reword something in the conversation so far. " if thread else "")
+                + "For anything else, or if you are unsure, reply with only the word TEAM.",
+                with_history(question, thread)).strip()
         except (swarm.AgentFailed, swarm.BudgetExceeded):
             text = ""
         with change:
@@ -251,7 +288,7 @@ def quick_answer(agents, task, run):
         first = next(((a, t) for a, t in replies if t), None)
     if Job.stopped:
         raise swarm.BudgetExceeded()
-    if not first or re.search(r"\bTEAM\b", first[1]) or len(first[1]) > 700:
+    if not first or re.search(r"\bTEAM\b", first[1]) or len(first[1]) > (1600 if thread else 700):
         return None
     run.log(first[0].name, "quick", "answered this directly, because it didn't need a team")
     return first[1]
@@ -533,8 +570,9 @@ def team():
                           for name, (_, env) in PROVIDERS.items()]}
 
 
-def work(task, demo, mode, run):
+def work(question, demo, mode, run, thread):
     begin, agents, final = time.time(), [], None
+    task = with_history(question, thread)
     try:
         if demo:
             agents = [FakeAgent(n, run) for n in ("Asha", "Bolt", "Cleo", "Dev")]
@@ -544,7 +582,7 @@ def work(task, demo, mode, run):
             raise SystemExit("Switch on at least 2 agents under Models.")
         emit(type="agents", names=[a.name for a in agents])
         agents = [watch(a, demo) for a in agents]
-        final = None if demo else quick_answer(agents, task, run)
+        final = None if demo else quick_answer(agents, question, thread, run)
         if final is None:
             ranked = elect(gather(agents, task, mode, run), task, run)
             for leader in ranked:
@@ -558,6 +596,9 @@ def work(task, demo, mode, run):
                         Job.answer = final
                         emit(type="answer", final=final, waiting=slow)
                         final = second_check(final, leader, task, mode, run)
+                    Job.answer = final
+                    emit(type="answer", final=final, waiting=[])
+                    follow_ups(leader, task, final)
                     break
                 except swarm.AgentFailed as e:
                     show(f"  ! leader {leader.name} failed ({e}); next in line takes over")
@@ -588,18 +629,18 @@ def work(task, demo, mode, run):
             Job.running = False
 
 
-def start(task, demo, mode):
+def start(task, demo, mode, thread):
     with Job.lock:
         if Job.running or finding.locked():
             return False
         run = LiveRun(swarm.MAX_CALLS)
         Job.number += 1
-        Job.events = [{"type": "start", "task": task, "demo": demo, "t": 0}]
+        Job.events = [{"type": "start", "task": task, "demo": demo, "thread": thread, "t": 0}]
         Job.begin, Job.answer = time.time(), ""
         Job.running, Job.run, Job.stopped = True, run, False
     (run.dir / "task.json").write_text(json.dumps({"task": task, "demo": demo, "mode": mode}), encoding="utf-8")
     builtins.print(f"\nRunning: {task[:100]}")
-    threading.Thread(target=work, args=(task, demo, mode, run), daemon=True).start()
+    threading.Thread(target=work, args=(task, demo, mode, run, thread), daemon=True).start()
     return True
 
 
@@ -706,7 +747,7 @@ class Handler(BaseHTTPRequestHandler):
             if not task:
                 return self.send({"error": "Write a task first."}, 400)
             mode = data.get("mode") if data.get("mode") in ("fast", "careful") else "auto"
-            if not start(task, bool(data.get("demo")), mode):
+            if not start(task, bool(data.get("demo")), mode, clean_thread(data.get("thread"))):
                 return self.send({"error": "The agents are busy. Wait for them to finish, or stop the run."}, 409)
             return self.send({"ok": True})
         if self.path == "/models":
@@ -797,13 +838,18 @@ h2{font-size:20px;line-height:1.2;margin:0;font-weight:700}
 .b{position:absolute;top:0;height:30px;min-width:7px;padding:0 7px;border-radius:5px;font-size:13px;line-height:30px;font-weight:600;text-align:left;white-space:nowrap;overflow:hidden;color:var(--ink);border-right:2px solid var(--bg)}
 .b.tiny{padding:0;color:transparent}
 .b:hover:not(:disabled){background:var(--ink);color:#fff}
-.pitch,.quick{background:var(--pitch)}.vote{background:var(--vote)}.plan,.review,.final{background:var(--lead);color:#12283a}.work{background:var(--work)}.critic,.recheck{background:var(--check);color:#fff}
+.pitch,.quick,.followups{background:var(--pitch)}.vote{background:var(--vote)}.plan,.review,.final{background:var(--lead);color:#12283a}.work{background:var(--work)}.critic,.recheck{background:var(--check);color:#fff}
 .busy{background:repeating-linear-gradient(135deg,#a9bfcb 0 5px,#c9d8e0 5px 10px)}
 .legend{display:flex;gap:6px 18px;flex-wrap:wrap;margin:12px 0 0;color:var(--soft);font-size:14px}.legend i{display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:-2px;margin-right:6px}
 .cols{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:26px;margin-top:34px;align-items:start}
 .answer{background:var(--paper);border-radius:14px;padding:24px 28px 30px}
 .head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;min-height:42px}
 #checking{margin:0 0 14px;padding:9px 14px;background:#e6e4fb;border-radius:8px}
+#next{margin-top:26px;border-top:1px solid var(--rule);padding-top:18px}#next h3{margin:0 0 10px;font-size:17px}
+#ideas{display:grid;gap:8px;justify-items:start}#ideas button{text-align:left;background:#e9f1f5;font-weight:500;line-height:1.35}#ideas button:hover:not(:disabled){background:var(--ink)}
+#follow{display:flex;gap:8px;margin-top:10px}#follow input{flex:1;min-width:0;background:#fff;border:1.5px solid var(--rule);border-radius:8px;padding:8px 12px}
+#thread{margin-top:34px;border-top:1px solid var(--rule)}#thread details{border-bottom:1px solid var(--rule);padding:10px 2px}#thread summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}#thread .md{padding:10px 0 4px 16px}
+.cols:has(#answer[hidden]) #log{grid-column:1/-1}
 #feed{max-height:640px;overflow:auto;border-top:1px solid var(--rule)}
 #feed>*{margin:0;border-bottom:1px solid var(--rule);padding:9px 2px}
 #feed summary{cursor:pointer}#feed .md{padding:6px 0 4px 16px;font-size:15px}
@@ -842,16 +888,18 @@ th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1p
 <p id="now" aria-live="polite"></p>
 <section class="lanes" id="lanes" aria-label="What each model is doing"></section>
 <p class="legend" id="legend"></p>
+<section id="thread" aria-label="Earlier in this conversation" hidden></section>
 <div class="cols">
-<section class="answer" id="answer" hidden><div class="head"><h2>Answer</h2><button class="line" id="copy">Copy</button></div><p id="checking" hidden></p><div class="md" id="final"></div></section>
+<section class="answer" id="answer" hidden><div class="head"><h2>Answer</h2><button class="line" id="copy">Copy</button></div><p id="checking" hidden></p><div class="md" id="final"></div>
+<div id="next"><h3 id="nexttitle">Ask a follow-up</h3><div id="ideas"></div><form id="follow"><input id="ask" type="text" maxlength="2000" aria-labelledby="nexttitle" placeholder="Type your own question"><button class="line" id="askgo">Ask</button></form></div></section>
 <section id="log" hidden><div class="head"><h2 id="feedtitle">What happened</h2><button class="text" id="all" hidden>Show everyone</button></div><div id="feed" tabindex="0" aria-label="Events"></div></section>
 </div>
 <section class="past"><h2>Past runs</h2><ul id="runs"></ul></section>
 </div>
 <script>
 const HOSTED=__HOSTED__,$=id=>document.getElementById(id);
-const LABEL={quick:"Reading",pitch:"Pitch",vote:"Vote",plan:"Plan",work:"Work",review:"Review",final:"Write",critic:"Check",recheck:"Second check",busy:"Waiting"};
-const DOING={quick:"reading the task",pitch:"pitching",vote:"voting",plan:"making the plan",work:"working",review:"reviewing the work",final:"writing the answer",critic:"checking the draft",recheck:"doing a second check"};
+const LABEL={quick:"Reading",pitch:"Pitch",vote:"Vote",plan:"Plan",work:"Work",review:"Review",final:"Write",critic:"Check",recheck:"Second check",followups:"Ideas",busy:"Waiting"};
+const DOING={quick:"reading the task",pitch:"pitching",vote:"voting",plan:"making the plan",work:"working",review:"reviewing the work",final:"writing the answer",critic:"checking the draft",recheck:"doing a second check",followups:"suggesting follow-up questions"};
 let S,playing=0,seen={job:0,n:0},live=null,online=true,clock=0;
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 function inline(t){
@@ -894,9 +942,11 @@ function md(text){
 $("legend").innerHTML=[["pitch","Pitch"],["vote","Vote"],["plan","Leading"],["work","Work"],["critic","Checking"],["busy","Waiting for a busy model"]].map(([c,t])=>`<span><i class="${c}"></i>${t}</span>`).join("");
 
 function reset(names=[]){
-  S={names:[],lanes:{},leader:"",only:"",t:0,done:false,running:false,final:"",events:[],calls:0};names.forEach(lane);
-  $("feed").replaceChildren();$("log").hidden=$("answer").hidden=$("msg").hidden=$("all").hidden=$("checking").hidden=true;$("feedtitle").textContent="What happened";draw();
+  S={names:[],lanes:{},leader:"",only:"",t:0,done:false,running:false,final:"",events:[],calls:0,thread:[],question:"",demo:false};names.forEach(lane);
+  $("feed").replaceChildren();$("log").hidden=$("answer").hidden=$("msg").hidden=$("all").hidden=$("checking").hidden=true;$("ideas").replaceChildren();$("ask").value="";past();$("feedtitle").textContent="What happened";draw();
 }
+function past(){$("thread").hidden=!S.thread.length;$("thread").innerHTML=S.thread.map(x=>`<details><summary>${esc(x.q)}</summary><div class="md">${md(x.a)}</div></details>`).join("")}
+function begin(e){S.thread=e.thread||[];S.question=e.task||"";S.demo=!!e.demo;past()}
 function lane(n){if(!S.lanes[n]){S.names.push(n);S.lanes[n]={blocks:[],what:"",pts:null,away:false}}return S.lanes[n]}
 const close=(l,t)=>{const b=l.blocks.at(-1);if(b&&b.e==null)b.e=t};
 const openB=l=>{const b=l.blocks.at(-1);return b&&b.e==null?b:null};
@@ -906,7 +956,7 @@ function sentence(){
   if(!S.names.length)return HOSTED?"Add your own API key under Models, or try the free demo.":"";
   if(!S.running)return S.note||(S.done?"":S.names.length+" models ready.");
   const by={};S.names.forEach(n=>{const b=openB(S.lanes[n]);if(b&&b.k!="busy")(by[b.k]??=[]).push(n)});
-  const k=["recheck","final","plan","review","critic","work","vote","pitch","quick"].find(k=>by[k]);
+  const k=["recheck","followups","final","plan","review","critic","work","vote","pitch","quick"].find(k=>by[k]);
   const slow=S.names.filter(n=>openB(S.lanes[n])?.k=="busy");
   return k?`${list(by[k])} ${by[k].length>1?"are":"is"} ${DOING[k]}.`:slow.length?`Waiting for ${list(slow)}, which ${slow.length>1?"are":"is"} busy.`:"Starting.";
 }
@@ -963,13 +1013,14 @@ const took=s=>(s>59?Math.floor(s/60)+" min ":"")+s%60+" s";
 function apply(e){
   if(e.type=="ping"){S.calls=e.calls;S.t=Math.max(S.t,e.t);return}
   if(e.t!=null)S.t=Math.max(S.t,e.t);
-  if(e.type=="start"){reset();S.running=true;$("task").value=e.task}
-  else if(e.type=="agents"){const r=S.running;reset(e.names);S.running=r}
+  if(e.type=="start"){reset();S.running=true;$("task").value=e.task;begin(e)}
+  else if(e.type=="agents"){const o=S;reset(e.names);S.running=o.running;begin({thread:o.thread,task:o.question,demo:o.demo})}
   else if(e.type=="log")log(e);
   else if(e.type=="status"){const l=lane(e.who);close(l,S.t);if(e.state!="idle"){l.blocks.push({k:e.state=="busy"?"busy":stage(e.stage),s:S.t,e:null})}}
   else if(e.type=="out"){const l=lane(e.who);l.away=e.what=="not available";l.what=e.what;add(e.who,"<strong>"+esc(e.who)+"</strong> "+esc(e.text))}
   else if(e.type=="note"){const n=S.names.filter(n=>e.text.includes(n)).sort((a,b)=>b.length-a.length)[0]||"";add(n,esc(e.text))}
-  else if(e.type=="answer"){show(e.final);if(e.waiting.length){$("checking").textContent=`You can read this now. ${list(e.waiting)} ${e.waiting.length>1?"are":"is"} still doing a second check, and the answer will update if they find a problem.`;$("checking").hidden=false}}
+  else if(e.type=="followups")$("ideas").innerHTML=e.questions.map(q=>`<button type="button">${esc(q)}</button>`).join("");
+  else if(e.type=="answer"){$("checking").hidden=true;show(e.final);if(e.waiting.length){$("checking").textContent=`You can read this now. ${list(e.waiting)} ${e.waiting.length>1?"are":"is"} still doing a second check, and the answer will update if they find a problem.`;$("checking").hidden=false}}
   else if(e.type=="done")end(e.final,e.seconds!=null?`Finished in ${took(e.seconds)} with ${e.calls} calls.`:"Finished.",e.waited);
   else if(e.type=="error"){fail(Error(e.text));stopLanes();S.note="Stopped."}
 }
@@ -980,7 +1031,7 @@ async function api(path,body){
   const d=await r.json().catch(()=>({error:"The site did not answer properly. Try again."}));if(!r.ok)throw Error(d.error);return d;
 }
 function fail(e){$("msg").textContent=e instanceof TypeError?(HOSTED?"Can't reach the site. Check your connection and try again.":"The swarm isn't running. Start it again in Terminal, then reload this page."):e.message;$("msg").hidden=false}
-function busyUI(on){$("go").disabled=$("demo").disabled=$("find").disabled=on;$("stop").hidden=!on;if(!on)$("stop").disabled=false}
+function busyUI(on){$("go").disabled=$("demo").disabled=$("find").disabled=$("askgo").disabled=on;$("ideas").inert=on;$("stop").hidden=!on;if(!on)$("stop").disabled=false}
 setInterval(()=>{if(S.running){S.t+=.25;draw()}},250);
 
 /* saved in this browser, for the hosted site */
@@ -1008,14 +1059,14 @@ async function stream(body){
   if(S.final&&events.length){const d=new Date(),id=d.toISOString();let a=[{id,title:body.task,demo:body.demo,events,final:S.final},...box.get("runs",[])].slice(0,15);while(a.length&&!box.set("runs",a))a.pop();runs()}
   live=null;busyUI(false);draw();
 }
-async function run(demo){
-  playing=0;$("msg").hidden=true;const task=$("task").value.trim()||(demo?"Plan a hackathon for 100 students":"");
+async function run(demo,question){
+  playing=0;$("msg").hidden=true;const thread=question?[...S.thread,{q:S.question,a:S.final}].slice(-3):[],task=question||$("task").value.trim()||(demo?"Plan a hackathon for 100 students":"");
   if(!task){fail(Error("Write a task first."));return $("task").focus()}
   const mode=$("mode").value;
-  if(!HOSTED)return api("/run",{task,demo,mode}).catch(fail);
+  if(!HOSTED)return api("/run",{task,demo,mode,thread}).catch(fail);
   const k=keys(),agents=mine().filter(a=>!a.off&&k[a.from]).map(({name,model,from})=>({name,model,from}));
   if(!demo&&agents.length<2){panel(true);return fail(Error("Real runs need at least 2 models. Add your own API key under Models, or try the free demo."))}
-  stream({task,demo,mode,agents:demo?[]:agents,keys:demo?{}:k});
+  stream({task,demo,mode,thread,agents:demo?[]:agents,keys:demo?{}:k});
 }
 /* older runs have no timings, so spread their steps out evenly */
 function timed(ev){
@@ -1033,7 +1084,8 @@ async function openRun(id,replay){
   try{d=HOSTED?box.get("runs",[]).find(r=>r.id==id):await api("/runs/"+id)}catch(e){return fail(e)}
   if(!d||me!=playing)return;
   const ev=timed(d.events).filter(e=>!["done","error","answer","start"].includes(e.type)),total=ev.at(-1)?.t||1;
-  reset(d.names||[]);$("task").value=d.task??d.title??"";
+  const st=d.events.find(e=>e.type=="start")||{task:d.task??d.title??"",demo:d.demo},names=d.events.find(e=>e.type=="agents")?.names||d.names||[];
+  reset(names);$("task").value=st.task;begin(st);
   if(!replay){ev.forEach(apply);end(d.final,"");return $("answer").scrollIntoView({behavior:"smooth",block:"start"})}
   $("now").scrollIntoView({behavior:"smooth",block:"start"});$("msg").textContent="Replaying a past run. No calls are being used.";$("msg").hidden=false;
   const speed=Math.max(1,total/22),t0=performance.now();let i=0;S.running=true;const keep=()=>{S.running=true};
@@ -1074,6 +1126,9 @@ $("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=$("pro
 $("form").onsubmit=e=>{e.preventDefault();run(false)};$("demo").onclick=()=>run(true);
 $("stop").onclick=()=>{$("stop").disabled=true;if(HOSTED)live?.abort();else api("/stop",{task:""}).catch(fail)};
 $("all").onclick=()=>filter("");
+const follow=q=>{if(!q)return $("ask").focus();run(S.demo,q);$("now").scrollIntoView({behavior:"smooth",block:"start"})};
+$("follow").onsubmit=e=>{e.preventDefault();follow($("ask").value.trim())};
+$("ideas").onclick=e=>{const b=e.target.closest("button");if(b)follow(b.textContent)};
 $("copy").onclick=()=>navigator.clipboard.writeText(S.final).then(()=>$("copy").textContent="Copied");
 $("runs").onclick=e=>{const b=e.target.closest("button");if(b)openRun(b.dataset.id,b.dataset.play)};
 $("task").onkeydown=e=>{if(e.key=="Enter"&&(e.metaKey||e.ctrlKey)&&!$("go").disabled)run(false)};
@@ -1122,7 +1177,7 @@ def worker():
     os.environ.update(job["keys"])
     Job.worker, Job.agents, Job.begin, Job.running = True, job["agents"], time.time(), True
     run = Job.run = LiveRun(swarm.MAX_CALLS)
-    emit(type="start", task=job["task"], demo=job["demo"])
+    emit(type="start", task=job["task"], demo=job["demo"], thread=job["thread"])
 
     def keep_alive():
         while Job.running:
@@ -1138,7 +1193,7 @@ def worker():
                          "Try Fast mode or a smaller task.")
                 os._exit(0)
     threading.Thread(target=keep_alive, daemon=True).start()
-    work(job["task"], job["demo"], job["mode"], run)
+    work(job["task"], job["demo"], job["mode"], run, job["thread"])
     os._exit(0)
 
 
@@ -1184,6 +1239,7 @@ def hosted(environ, start_response):
             result = find_models(data["provider"], key, have)
             return answer("400 Bad Request" if "error" in result else "200 OK", result)
         task, demo = str(data.get("task") or "").strip()[:8000], bool(data.get("demo"))
+        thread = clean_thread(data.get("thread"))
         agents, keys = ([], {}) if demo else check_team(data)
         if not task or not demo and len(agents) < 2:
             raise ValueError("Write a task and switch on at least 2 models.")
@@ -1192,7 +1248,7 @@ def hosted(environ, start_response):
         return answer("400 Bad Request", {"error": text})
     mode = data.get("mode") if data.get("mode") in ("fast", "careful") else "auto"
     return answer("200 OK", stream({"task": task, "demo": demo, "mode": mode, "agents": agents,
-                                    "keys": keys}), "application/x-ndjson")
+                                    "keys": keys, "thread": thread}), "application/x-ndjson")
 
 
 def main():

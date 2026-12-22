@@ -29,6 +29,8 @@ Greetings and one-line questions get a direct answer from one model. For anythin
 
 Agents don't do their own arithmetic. They write sums, and `calculator.py` works them out.
 
+After each answer you get three suggested follow-up questions, or you can type your own. The models remember the last few answers.
+
 ## Modes
 
 | Mode | Before the vote | Leader can send work back |
