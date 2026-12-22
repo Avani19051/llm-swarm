@@ -89,6 +89,7 @@ Import the repository on Vercel and press **Deploy**. There are no settings or k
 
 - **On your computer:** keys are stored in `.env`, which Git ignores. The page can only be opened from that computer.
 - **On the hosted site:** visitors use their own keys. A key is saved in the visitor's browser and sent through the site to the provider when they run a task. The site doesn't store it. Don't use it on a shared computer.
+- **Visitor counts:** the hosted site uses Vercel Web Analytics to count visits, without cookies. The version on your computer doesn't.
 
 ## Limits
 

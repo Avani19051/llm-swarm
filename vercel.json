@@ -3,5 +3,5 @@
   "functions": {
     "api/index.py": { "maxDuration": 300, "includeFiles": "{swarm,swarm_web,calculator}.py" }
   },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }]
+  "rewrites": [{ "source": "/((?!_vercel/).*)", "destination": "/api/index" }]
 }

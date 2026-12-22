@@ -868,7 +868,7 @@ th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1p
 @media(max-width:560px){.wrap{padding:16px 14px 60px}.lane{grid-template-columns:118px minmax(0,1fr)}.who{font-size:14.5px}#now{font-size:21px}.answer{padding:18px 16px}.bar{padding-left:12px}.past li{flex-wrap:wrap}.past li div{flex-basis:100%}}
 @media(prefers-reduced-motion:no-preference){.b.open{animation:p 1.4s ease-in-out infinite alternate}@keyframes p{to{filter:brightness(1.13)}}}
 </style>
-</head>
+__COUNTER__</head>
 <body>
 <div class="wrap">
 <header><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><h1>Swarm</h1><p>AI models that elect a leader and work as a team. Built by Avani Singh.</p></header>
@@ -1139,11 +1139,18 @@ addEventListener("resize",()=>draw());
 </html>"""
 
 
+# Vercel Web Analytics: counts visits to the hosted site, without cookies
+COUNTER = """<script>window.va=window.va||function(){(window.vaq=window.vaq||[]).push(arguments)}</script>
+<script defer src="/_vercel/insights/script.js"></script>
+"""
+
+
 def page(hosted):
     agents = [] if not hosted else [
         {"name": a["name"], "model": a["model"], "from": name}
         for a in config() for name, (_, env) in PROVIDERS.items() if env == a["key_env"]]
-    return PAGE.replace("__HOSTED__", json.dumps(hosted)).replace("__AGENTS__", json.dumps(agents))
+    return PAGE.replace("__HOSTED__", json.dumps(hosted)).replace(
+        "__AGENTS__", json.dumps(agents)).replace("__COUNTER__", COUNTER if hosted else "")
 
 
 # ---------- hosted site (Vercel) ----------
@@ -1215,7 +1222,7 @@ def hosted(environ, start_response):
             ("Content-Type", kind + "; charset=utf-8"), ("Cache-Control", "no-store"),
             ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
-            ("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src "
+            ("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src "
              "'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'")])
         return body if not isinstance(body, (str, dict)) else [
             (body if isinstance(body, str) else json.dumps(body)).encode()]
