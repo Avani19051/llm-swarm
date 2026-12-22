@@ -11,7 +11,9 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -33,23 +35,35 @@ import calculator  # noqa: E402
 import swarm  # noqa: E402
 
 RUN_ID = re.compile(r"\d{8}-\d{6}")
-HEADING = re.compile(r"^## (pitch|vote|leader|plan|work \S+|level|review|draft|critic|late): (.+)$", re.M)
+HEADING = re.compile(r"^## (pitch|vote|leader|plan|work \S+|level|review|draft|critic|late|quick|recheck|revised): (.+)$", re.M)
 
 
 class Job:
     """The run in progress and everything that has happened in it."""
     lock = threading.Lock()
     number, events, running, run, stopped = 0, [], False, None, False
+    begin, worker, agents, answer = 0, False, None, ""
 
 
 def emit(**event):
     with Job.lock:
-        Job.events.append(event)
+        event["t"] = round(time.time() - Job.begin, 1)
+        if Job.worker:  # on the hosted site each run is its own process and prints its events
+            sys.__stdout__.write(json.dumps(event) + "\n")
+            sys.__stdout__.flush()
+        else:
+            Job.events.append(event)
+
+
+def say(*args, **kwargs):
+    """Print in Terminal, but stay quiet on the hosted site."""
+    if not Job.worker:
+        builtins.print(*args, **kwargs)
 
 
 def show(*args, **kwargs):
     """Replaces print inside the swarm: still prints, and tells the page."""
-    builtins.print(*args, **kwargs)
+    say(*args, **kwargs)
     line = " ".join(str(a) for a in args).strip()
     busy = re.match(r"\.\.\. (.+) is busy, retrying in (\d+)s", line)
     if busy:
@@ -66,7 +80,7 @@ class LiveRun(swarm.Run):
 
     def __init__(self, max_calls):
         super().__init__(max_calls)
-        self.late, self.workers, self.over = [], [], False
+        self.late, self.workers, self.over, self.pending, self.draft = [], [], False, set(), ""
 
     def join(self, agent):
         """A slow agent has arrived: it can check the draft and take over failed work."""
@@ -75,9 +89,11 @@ class LiveRun(swarm.Run):
         agent.late = True
         self.late.append(agent)
         self.workers.append(agent)
-        self.log(agent.name, "late", "arrived late and joined as a checker")
+        self.log(agent.name, "late", "has arrived and will check the work")
 
     def log(self, who, stage, text):
+        if stage == "draft":
+            self.draft = text
         super().log(who, stage, text)
         emit(type="log", who=who, stage=stage, text=text)
 
@@ -116,21 +132,23 @@ HARD = {"brief": False, "think": None, "reviews": 2}
 
 class LiveAgent(swarm.Agent):
     """Same agent, but it gives up on a busy API sooner and can think less or more."""
-    out = False
+    out = checked = False
 
     def ask(self, system, user):
         care = self.run.care
         stage = re.match(r"STAGE: ([A-Z]+)", system)
         if care["brief"] and stage:
             system += " " + BRIEF.get(stage[1], "")
-        quick = stage and stage[1] in ("PITCH", "VOTE")
-        patient = stage and stage[1] == "PITCH"  # nobody waits for a late pitch, so keep trying
-        tries = 6 if patient else 3
+        quick = stage and stage[1] in ("PITCH", "VOTE", "QUICK")
+        patient = stage and stage[1] in ("PITCH", "RECHECK")  # nobody waits for a late pitch, so keep trying
+        tries = 6 if patient else 1 if stage and stage[1] == "QUICK" else 3
         data = {"model": self.model, self.token_param: 3000 if care["think"] or quick else 4000,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": user}]}
         if care["think"] or quick:
             data["reasoning_effort"] = "low"
+        if stage and stage[1] == "CRITIC":
+            self.checked = True
         error = "unknown error"
         for attempt in range(tries):
             if self.out:
@@ -171,6 +189,9 @@ class LiveAgent(swarm.Agent):
             if attempt < tries - 1 and not self.out:
                 show(f"  ... {self.name} is busy, retrying in {round(wait)}s")
                 time.sleep(wait)
+                if not self.out:
+                    emit(type="status", who=self.name, state="working",
+                         stage=stage[1].lower() if stage else "")
         raise swarm.AgentFailed(f"{self.name}: {error}")
 
 
@@ -199,6 +220,43 @@ def middle(numbers):
     return sorted(numbers)[len(numbers) // 2]
 
 
+def quick_answer(agents, task, run):
+    """Greetings and one-line questions don't need a team. Three agents look at the task and
+    the first to reply decides: it answers directly, or says TEAM."""
+    if len(task) > 200:
+        return None
+    replies, change, begin = [], threading.Condition(), time.time()
+    asked = random.sample(agents, min(3, len(agents)))
+
+    def look(agent):
+        try:
+            text = agent.ask(
+                "STAGE: QUICK. If this message is a greeting, small talk, or a simple question "
+                "that needs only a sentence or two and no calculation, comparison, plan, research "
+                "or judgement, reply to it directly in under 60 words. For anything else, or if "
+                "you are unsure, reply with only the word TEAM.", task).strip()
+        except (swarm.AgentFailed, swarm.BudgetExceeded):
+            text = ""
+        with change:
+            replies.append((agent, text))
+            change.notify()
+
+    for a in asked:
+        threading.Thread(target=look, args=(a,), daemon=True).start()
+    with change:
+        while not any(t for _, t in replies) and len(replies) < len(asked):
+            if Job.stopped or time.time() - begin > 12:
+                break
+            change.wait(1)
+        first = next(((a, t) for a, t in replies if t), None)
+    if Job.stopped:
+        raise swarm.BudgetExceeded()
+    if not first or re.search(r"\bTEAM\b", first[1]) or len(first[1]) > 700:
+        return None
+    run.log(first[0].name, "quick", "answered this directly, because it didn't need a team")
+    return first[1]
+
+
 def gather(agents, task, mode, run):
     """Everyone pitches at once and rates the difficulty. Harder tasks wait longer for slow
     agents. Any that are still not done keep trying, and join as checkers when they arrive."""
@@ -222,6 +280,7 @@ def gather(agents, task, mode, run):
             pass
         with change:
             finished.append(agent)
+            run.pending.discard(agent)
             if not text and not agent.out:
                 emit(type="out", who=agent.name, what="not available",
                      text="could not be reached, so it is not part of this run")
@@ -237,26 +296,27 @@ def gather(agents, task, mode, run):
         threading.Thread(target=pitch, args=(a,), daemon=True).start()
     with change:
         while len(finished) < len(agents) and not Job.stopped:
-            need, patience = len(agents), 180
+            need, patience = len(agents), 75
             if mode == "fast":
                 need, patience = 3, 20
-            elif mode == "auto":
+            else:
                 easy = len(ready) >= 3 and middle([d for *_, d in ready]) <= 2
-                patience = 15 if easy else 60
+                patience = (12 if easy else 40) if mode == "auto" else (25 if easy else 75)
             if len(ready) >= need or len(ready) >= 2 and time.time() - begin > patience:
                 break
             change.wait(1)
         pitches, started = list(ready), True
+        run.pending = {a for a in agents if a not in finished}
         for a in agents:
             if a not in finished:
                 emit(type="out", who=a.name, what="running late",
-                     text="is slow today. The others are starting, and it will join when it answers")
+                     text="is slow, so it can't be leader this time. It will check the work when it answers")
     if Job.stopped:
         raise swarm.BudgetExceeded()
     if len(pitches) < 2:
         raise SystemExit("Fewer than 2 agents answered. Wait a minute, then run it again.")
     level = middle([d for *_, d in pitches])
-    run.care = (SIMPLE if mode == "fast" else HARD if mode == "careful" else
+    run.care = (SIMPLE if mode == "fast" else (MEDIUM if level <= 2 else HARD) if mode == "careful" else
                 SIMPLE if level <= 2 else MEDIUM if level == 3 else HARD)
     swarm.MAX_REVIEWS = rounds = run.care["reviews"]
     random.shuffle(pitches)  # fair order for voting and ties
@@ -366,11 +426,10 @@ def save_key(name, key):
     os.environ[name] = key
 
 
-def find_models(provider, key):
+def find_models(provider, key, agents):
     """Test chat models from one provider and add up to 2 that follow instructions."""
     base, key_env = PROVIDERS[provider]
-    swarm.load_env()
-    new_key, key = bool(key), key or os.environ.get(key_env, "")
+    begin = time.time()
     if not key:
         return {"error": f"Paste your {provider} key first."}
     listing, status, error = fetch(base + "/models", key)
@@ -378,7 +437,6 @@ def find_models(provider, key):
         return {"error": f"{provider} did not accept this key. Copy it again and check that nothing is missing."}
     if not listing:
         return {"error": f"Could not reach {provider}: {error.replace(key, '...')}"}
-    agents = config()
     have = {a["model"].removeprefix("models/") for a in agents}
     ids = [m["id"].removeprefix("models/") for m in listing.get("data") or []]
     ids = [i for i in ids if i not in have and not NOT_CHAT.search(i)
@@ -390,11 +448,11 @@ def find_models(provider, key):
     added, notes, makers = [], [], set()
     for model in ids:
         maker = model.split("/")[0] if "/" in model and provider != "Groq" else model
-        if len(added) == 2 or len(notes) == 8:
+        if len(added) == 2 or len(notes) == 8 or time.time() - begin > 200:
             break
         if maker in makers:
             continue
-        builtins.print(f"Testing {model} ...")
+        say(f"Testing {model} ...")
         reply, status, error = fetch(base + "/chat/completions", key, {
             "model": model, "max_tokens": 3000, "messages": [{"role": "user", "content":
             'A pen costs 12 rupees and a book costs 40. What do 3 pens and 1 book cost? '
@@ -418,15 +476,45 @@ def find_models(provider, key):
         agents.append({"name": name, "base_url": base, "key_env": key_env, "model": model,
                        "extra": True})
         added.append(name)
-    if new_key:
-        save_key(key_env, key)
-    if added:
-        save("agents.json", json.dumps(agents, indent=2))
-    return {"added": added, "notes": notes}
+    return {"added": added, "notes": notes, "entries": agents[len(agents) - len(added):]}
 
 
 def config():
+    if Job.agents is not None:
+        return Job.agents
     return json.loads(Path("agents.json").read_text(encoding="utf-8"))
+
+
+def second_check(final, leader, task, mode, run):
+    """Slow agents never lead, but they always get a say: any that missed the draft go through
+    the finished answer in detail. The leader fixes what they find."""
+    begin, patience = time.time(), {"fast": 45, "auto": 90}.get(mode, 150)
+    while run.pending and time.time() - begin < patience and not Job.stopped:
+        time.sleep(0.3)
+    slow = [a for a in run.late if not a.checked]
+    notes = swarm.in_parallel(lambda a: a.ask(
+        "STAGE: RECHECK. You did not write this answer. Go through it in detail. Redo every "
+        "calculation, compare each part with the TASK, and look for contradictions, missing parts "
+        "and facts stated without evidence. If nothing serious is wrong, reply only OK. Otherwise "
+        "list each serious problem and its fix. No praise.",
+        f"TASK: {task}\n\nANSWER:\n{final}"), slow) if slow and not Job.stopped else []
+    for a, note in notes:
+        run.log(a.name, "recheck", note)
+    problems = "\n\n".join(n for _, n in notes if len(n) > 40 or not re.match(r"\W*OK\b", n, re.I))
+    if not problems or Job.stopped:
+        return final
+    others = [a for a in run.workers if a is not leader]
+    try:
+        fixed = swarm.ask_first(
+            [leader] + others, "STAGE: FINAL REVISION. You are the leader. Fix every valid "
+            "criticism and return the complete corrected answer, written for a person to read. Keep "
+            "everything that was right. Do not mention the criticism or this check. Keep the short "
+            "list titled 'Unverified assumptions' at the end.",
+            f"TASK: {task}\n\nDRAFT:\n{final}\n\nCRITICISM:\n{problems}")
+        run.log(leader.name, "revised", "corrected the answer")
+        return fixed
+    except (swarm.AgentFailed, swarm.BudgetExceeded):
+        return f"{final}\n\n### Problems found in the second check, not fixed yet\n\n{problems}"
 
 
 def usable():
@@ -446,7 +534,7 @@ def team():
 
 
 def work(task, demo, mode, run):
-    begin, agents = time.time(), []
+    begin, agents, final = time.time(), [], None
     try:
         if demo:
             agents = [FakeAgent(n, run) for n in ("Asha", "Bolt", "Cleo", "Dev")]
@@ -456,21 +544,34 @@ def work(task, demo, mode, run):
             raise SystemExit("Switch on at least 2 agents under Models.")
         emit(type="agents", names=[a.name for a in agents])
         agents = [watch(a, demo) for a in agents]
-        ranked = elect(gather(agents, task, mode, run), task, run)
-        for leader in ranked:
-            try:
-                run.workers = [a for a in ranked if a is not leader] + run.late
-                final = swarm.lead(leader, run.workers, task, run)
-                break
-            except swarm.AgentFailed as e:
-                show(f"  ! leader {leader.name} failed ({e}); next in line takes over")
-        else:
-            raise SystemExit("Every agent was busy or failed. Wait a minute, then run it again.")
+        final = None if demo else quick_answer(agents, task, run)
+        if final is None:
+            ranked = elect(gather(agents, task, mode, run), task, run)
+            for leader in ranked:
+                try:
+                    run.workers = [a for a in ranked if a is not leader] + run.late
+                    final = swarm.lead(leader, run.workers, task, run)
+                    slow = [a.name for a in agents
+                            if a in run.pending or a in run.late and not getattr(a, "checked", 1)]
+                    if slow:
+                        run.draft = ""
+                        Job.answer = final
+                        emit(type="answer", final=final, waiting=slow)
+                        final = second_check(final, leader, task, mode, run)
+                    break
+                except swarm.AgentFailed as e:
+                    show(f"  ! leader {leader.name} failed ({e}); next in line takes over")
+            else:
+                raise SystemExit("Every agent was busy or failed. Wait a minute, then run it again.")
         (run.dir / "final.md").write_text(final, encoding="utf-8")
-        builtins.print(f"Finished in {run.calls} calls. Saved in {run.dir}")
+        say(f"Finished in {run.calls} calls. Saved in {run.dir}")
         emit(type="done", final=final, id=run.dir.name, calls=run.calls,
              seconds=round(time.time() - begin))
     except swarm.BudgetExceeded:
+        if Job.answer:
+            (run.dir / "final.md").write_text(Job.answer, encoding="utf-8")
+            emit(type="done", final=Job.answer, calls=run.calls, seconds=round(time.time() - begin))
+            return
         emit(type="error", text="You stopped this run. The work so far is saved in its transcript."
              if Job.stopped else f"Stopped at the limit of {swarm.MAX_CALLS} calls. "
              "The work so far is saved in its transcript.")
@@ -480,6 +581,9 @@ def work(task, demo, mode, run):
         run.over = True
         for a in agents:
             a.out = True  # stop any that are still trying
+        if not Job.worker:
+            with Job.lock:
+                (run.dir / "events.json").write_text(json.dumps(Job.events), encoding="utf-8")
         with Job.lock:
             Job.running = False
 
@@ -490,7 +594,8 @@ def start(task, demo, mode):
             return False
         run = LiveRun(swarm.MAX_CALLS)
         Job.number += 1
-        Job.events = [{"type": "start", "task": task, "demo": demo}]
+        Job.events = [{"type": "start", "task": task, "demo": demo, "t": 0}]
+        Job.begin, Job.answer = time.time(), ""
         Job.running, Job.run, Job.stopped = True, run, False
     (run.dir / "task.json").write_text(json.dumps({"task": task, "demo": demo, "mode": mode}), encoding="utf-8")
     builtins.print(f"\nRunning: {task[:100]}")
@@ -531,6 +636,11 @@ def past_run(run_id):
                "text": text[m.end():n.start() if n else len(text)].strip()}
               for m, n in zip(marks, marks[1:] + [None])]
     names = list(dict.fromkeys(e["who"] for e in events if e["stage"] == "pitch"))
+    try:  # newer runs also keep the timing of every step
+        events = json.loads(read(folder / "events.json"))
+        names = next(e["names"] for e in events if e["type"] == "agents")
+    except (ValueError, StopIteration):
+        pass
     return {"id": run_id, "task": about(folder).get("task", ""), "names": names,
             "events": events, "final": read(folder / "final.md")}
 
@@ -561,7 +671,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         url = urlparse(self.path)
         if url.path == "/":
-            return self.send(PAGE, kind="text/html")
+            return self.send(page(False), kind="text/html")
         if url.path == "/team":
             try:
                 return self.send(team())
@@ -573,7 +683,7 @@ class Handler(BaseHTTPRequestHandler):
             with Job.lock:
                 since = since if job == Job.number else 0
                 return self.send({"job": Job.number, "from": since, "events": Job.events[since:],
-                                  "running": Job.running, "calls": Job.run.calls if Job.run else 0,
+                                  "running": Job.running, "t": round(time.time() - Job.begin, 1), "calls": Job.run.calls if Job.run else 0,
                                   "max": swarm.MAX_CALLS})
         if url.path == "/runs":
             return self.send(past_runs())
@@ -615,7 +725,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send({"error": "Choose a provider."}, 400)
                 if key and not re.fullmatch(r"[\w.:-]{10,300}", key):
                     return self.send({"error": "That doesn't look like a key. Copy it again without spaces."}, 400)
-                result = find_models(data["provider"], key)
+                swarm.load_env()
+                key_env, agents = PROVIDERS[data["provider"]][1], config()
+                result = find_models(data["provider"], key or os.environ.get(key_env, ""), agents)
+                if key and "error" not in result:
+                    save_key(key_env, key)
+                if result.get("added"):
+                    save("agents.json", json.dumps(agents, indent=2))
                 return self.send(result, 400 if "error" in result else 200)
             except (OSError, ValueError, KeyError) as e:
                 return self.send({"error": f"Can't update agents.json: {e!r}"}, 400)
@@ -635,128 +751,109 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Swarm by Avani Singh</title>
 <style>
-:root{--ink:#35206b;--soft:#6a5a92;--page:#fbf0f3;--table:#f3d9e1;--slip:#fff;--gold:#f6b81a;--green:#17694c;--line:#dcc3d0}
+:root{--ink:#12283a;--soft:#51687a;--bg:#dfeaf0;--paper:#fff;--rule:#b9ccd7;--pitch:#8fc3e8;--vote:#f3cf4e;--lead:#f0643c;--work:#3fa887;--check:#6b62d9}
 *{box-sizing:border-box}
-body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 "Avenir Next",Avenir,"Segoe UI",Ubuntu,sans-serif}
-.wrap{max-width:1240px;margin:0 auto;padding:28px 28px 80px}
-h1,h2,h3,.name{font-family:"Avenir Next Condensed","Avenir Next","Arial Narrow",Ubuntu,sans-serif}
-header{display:flex;justify-content:space-between;align-items:baseline;gap:20px;flex-wrap:wrap}
-h1{font-size:46px;line-height:1;margin:0;font-weight:800;letter-spacing:-.5px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next",Avenir,"Segoe UI",Ubuntu,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:22px 26px 90px}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:20px}
+h1{font-size:25px;font-weight:800;margin:0;letter-spacing:-.3px;line-height:1}
+.mark{display:grid;gap:3px;width:30px}.mark i{height:6px;border-radius:3px;background:var(--work)}.mark i:nth-child(1){width:60%;background:var(--pitch)}.mark i:nth-child(2){background:var(--lead)}.mark i:nth-child(3){width:75%;margin-left:25%}
 header p{margin:0;color:var(--soft)}
-form{margin:22px 0 0;background:var(--slip);border:2px solid var(--ink)}
-textarea{display:block;width:100%;min-height:84px;border:0;padding:16px 18px;font:inherit;font-size:18px;color:var(--ink);background:none;resize:vertical}
-textarea::placeholder{color:#8b7daa}
-.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 12px;border-top:1px solid var(--line)}
-.bar span{flex:1;min-width:180px;color:var(--soft);font-size:14px;padding-left:6px}
-button{font:inherit;font-weight:600;color:var(--ink);background:none;border:2px solid var(--ink);padding:7px 16px;cursor:pointer}
-button.main{background:var(--ink);color:#fff}
-button.plain{border-color:transparent;text-decoration:underline;text-underline-offset:3px;padding:7px 8px}
-button:hover:not(:disabled){background:var(--gold);color:var(--ink);border-color:var(--ink)}
-button:disabled{opacity:.45;cursor:default}
-:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+button,select,input,textarea{font:inherit;color:var(--ink)}
+button{font-weight:600;border:0;background:none;padding:9px 16px;border-radius:8px;cursor:pointer}
+button.main{background:var(--ink);color:#fff;padding:9px 26px}
+button.line{box-shadow:inset 0 0 0 1.5px var(--ink)}
+button.text{padding:9px 6px;text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px}
+button:hover:not(:disabled){background:var(--lead);color:#fff}button.text:hover:not(:disabled){background:none;color:var(--lead)}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:3px solid var(--check);outline-offset:2px}
 [hidden]{display:none!important}
-.bar label{display:flex;align-items:center;gap:6px;cursor:pointer}select,input[type=password]{font:inherit;font-size:15px;color:var(--ink);background:#fff;border:2px solid var(--ink);border-radius:0;padding:6px 8px;min-width:0}input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--ink)}
-.models{margin-top:10px}.models summary{cursor:pointer;font-weight:600;padding:6px 0}
-.models ul{list-style:none;margin:6px 0 16px;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:0 24px}
-.models li{border-bottom:1px solid var(--line);padding:8px 0}.models label{display:flex;gap:10px;align-items:center;cursor:pointer}.models small{color:var(--soft);margin-left:auto;padding-left:8px}
-.models form{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0;border:0;background:none}.models form input{flex:1;min-width:220px}.models p{margin:10px 0 0;color:var(--soft);max-width:80ch}.models a{color:var(--ink)}
-.seat.out{opacity:.5;border-style:dotted}
-.msg{margin:16px 0 0;padding:12px 16px;background:var(--gold)}
-.steps{display:flex;list-style:none;margin:30px 0 14px;padding:0;gap:4px;flex-wrap:wrap}
-.steps li{flex:1;min-width:76px;border-top:5px solid var(--line);padding-top:6px;color:var(--soft);font-size:15px}
-.steps li.ok{border-color:var(--ink)}
-.steps li.now{border-color:var(--gold);color:var(--ink);font-weight:700}
-.live{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:28px}
-.floor{position:relative;height:500px}
-.floor::before{content:"";position:absolute;inset:12% 13%;background:var(--table);border-radius:50%}
-.floor svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
-.floor path{fill:none;stroke:var(--ink);stroke-width:2;opacity:.75}
-.floor path.job{stroke-dasharray:3 6;opacity:.45}
-.floor path.on{stroke:var(--gold);stroke-width:4;opacity:1}
-.seat{position:absolute;width:148px;min-height:78px;transform:translate(-50%,-50%);background:var(--slip);color:var(--ink);border:2px solid var(--ink);padding:9px 11px;text-align:left;font-weight:400;transition:left .8s ease,top .8s ease,background .4s}
-.seat .name{display:block;font-weight:700;font-size:18px;line-height:1.12;overflow-wrap:anywhere;padding-right:14px}
-.seat .what{display:block;font-size:13.5px;line-height:1.3;margin-top:3px;color:var(--soft)}
-.seat.leader{background:var(--gold)}
-.seat.leader .what{color:var(--ink)}
-.seat.busy{border-style:dashed}
-.seat.picked{outline:3px solid var(--ink);outline-offset:3px}
-.seat.voted::after{content:"";position:absolute;right:9px;top:9px;width:7px;height:19px;border-radius:4px 4px 3px 3px;background:var(--ink)}
-.seat.working::before{content:"";position:absolute;left:0;bottom:0;height:5px;width:35%;background:var(--ink);animation:go 1.3s ease-in-out infinite alternate}
-@keyframes go{to{left:65%}}
-.tally{display:flex;gap:4px;margin-top:6px;height:14px}
-.tally i{width:3px;background:var(--ink);transform:rotate(8deg)}
-.pts{display:block;font-weight:700;font-size:14px;margin-top:4px}
-.key{margin:6px 0 0;color:var(--soft);font-size:14px}
-.key b{display:inline-block;width:6px;height:15px;border-radius:4px 4px 3px 3px;background:var(--ink);vertical-align:-2px;margin-right:4px}
-h2{font-size:27px;line-height:1.1;margin:0 0 10px;font-weight:700}
-.feedhead{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
-.feed{height:492px;overflow:auto;border-top:2px solid var(--ink)}
-.feed details,.feed p{margin:0;border-bottom:1px solid var(--line);padding:9px 2px}
-.feed summary{cursor:pointer}
-.feed p{color:var(--soft);font-size:14px}.feed p.won{background:var(--gold);color:var(--ink);font-size:16px;padding-left:10px}
-.feed .md{font-size:15px;padding:4px 0 6px 16px}
-.answer{margin-top:44px;background:var(--slip);border:2px solid var(--ink);padding:30px 36px 38px}
-.answer .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-.answer .top h2{margin:0}
-.md{overflow-wrap:anywhere}
-.answer .md>p,.answer .md>ul,.answer .md>ol,.answer .md>blockquote{max-width:74ch}
-.md h3{font-size:23px;line-height:1.2;margin:26px 0 8px}.md h4{font-size:18px;margin:20px 0 6px}
-.md p{margin:0 0 12px;color:inherit;border:0;padding:0;font-size:inherit}
-.md ul,.md ol{padding-left:24px;margin:0 0 12px}
-.md pre{background:var(--page);padding:12px 14px;overflow:auto;font-size:14px}
-.md code{background:var(--page);padding:1px 4px;font-size:.9em}.md pre code{padding:0}
-.md blockquote{margin:0 0 12px;padding-left:14px;border-left:4px solid var(--gold)}
-.md hr{border:0;border-top:1px solid var(--line);margin:22px 0}
-.scroll{overflow-x:auto;margin:0 0 16px}
-table{border-collapse:collapse;font-size:15px;min-width:100%}
-th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1px solid var(--line);overflow-wrap:normal}
-th{border-bottom:2px solid var(--ink)}
-.past{margin-top:48px}
-.past ul{list-style:none;margin:0;padding:0;border-top:2px solid var(--ink)}
-.past li{display:flex;align-items:center;gap:14px;border-bottom:1px solid var(--line);padding:7px 0}
-.past li div{flex:1;min-width:0}
-.past li div>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.past small{color:var(--soft);font-size:14px}
-@media(max-width:900px){.live{grid-template-columns:minmax(0,1fr)}.feed{height:auto;max-height:420px}}
-@media(max-width:600px){.steps{flex-wrap:nowrap}.steps li{min-width:0;font-size:12px}.wrap{padding:20px 14px 60px}.floor{height:540px}.seat{width:112px;padding:7px 8px}.seat .name{font-size:15px}.answer{padding:20px 16px}.past li{flex-wrap:wrap}.past li div{flex-basis:100%}}
-@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}.seat.working::before{width:100%}}
+#form{background:var(--paper);border-radius:14px}
+#task{display:block;width:100%;min-height:92px;border:0;background:none;resize:vertical;padding:18px 20px 8px;font-size:19px;line-height:1.45;border-radius:14px}
+#task::placeholder{color:#6d8191}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px 12px 20px}
+.bar .gap{flex:1}
+select,input[type=password]{background:#fff;border:1.5px solid var(--rule);border-radius:8px;padding:7px 10px;min-width:0}
+input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--ink)}
+#models{margin-top:12px;background:var(--paper);border-radius:14px;padding:18px 20px}
+#models h2{margin:0 0 6px}
+#agents{list-style:none;margin:0 0 18px;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:0 26px}
+#agents label{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--rule);cursor:pointer}
+#agents small{margin-left:auto;color:var(--soft)}
+#add{display:flex;gap:10px;flex-wrap:wrap}#add input{flex:1;min-width:200px}
+#models p{margin:10px 0 0;color:var(--soft);max-width:80ch}a{color:inherit}
+.msg{margin:12px 0 0;padding:12px 20px;background:var(--vote);border-radius:14px}
+h2{font-size:20px;line-height:1.2;margin:0;font-weight:700}
+#now{font-size:27px;line-height:1.22;font-weight:700;letter-spacing:-.3px;margin:34px 0 14px;max-width:32em;min-height:1.22em}
+.lanes{position:relative}
+.lane{display:grid;grid-template-columns:190px minmax(0,1fr);align-items:center;border-top:1px solid var(--rule);min-height:50px}
+.lane:last-child{border-bottom:1px solid var(--rule)}
+.who{text-align:left;padding:6px 10px 6px 0;font-weight:600;line-height:1.2;border-radius:0;overflow-wrap:anywhere}
+.who:hover:not(:disabled){background:none;color:var(--lead)}
+.who small{display:block;font-weight:400;color:var(--soft);font-size:13.5px;margin-top:2px}
+.lane.leader{background:linear-gradient(90deg,var(--lead) 5px,transparent 5px)}.lane.leader .who{padding-left:15px}
+.lane.dim{opacity:.55}.lane.picked .who{text-decoration:underline;text-underline-offset:4px}
+.track{position:relative;height:30px}
+.b{position:absolute;top:0;height:30px;min-width:7px;padding:0 7px;border-radius:5px;font-size:13px;line-height:30px;font-weight:600;text-align:left;white-space:nowrap;overflow:hidden;color:var(--ink);border-right:2px solid var(--bg)}
+.b.tiny{padding:0;color:transparent}
+.b:hover:not(:disabled){background:var(--ink);color:#fff}
+.pitch,.quick{background:var(--pitch)}.vote{background:var(--vote)}.plan,.review,.final{background:var(--lead);color:#12283a}.work{background:var(--work)}.critic,.recheck{background:var(--check);color:#fff}
+.busy{background:repeating-linear-gradient(135deg,#a9bfcb 0 5px,#c9d8e0 5px 10px)}
+.legend{display:flex;gap:6px 18px;flex-wrap:wrap;margin:12px 0 0;color:var(--soft);font-size:14px}.legend i{display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:-2px;margin-right:6px}
+.cols{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:26px;margin-top:34px;align-items:start}
+.answer{background:var(--paper);border-radius:14px;padding:24px 28px 30px}
+.head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;min-height:42px}
+#checking{margin:0 0 14px;padding:9px 14px;background:#e6e4fb;border-radius:8px}
+#feed{max-height:640px;overflow:auto;border-top:1px solid var(--rule)}
+#feed>*{margin:0;border-bottom:1px solid var(--rule);padding:9px 2px}
+#feed summary{cursor:pointer}#feed .md{padding:6px 0 4px 16px;font-size:15px}
+#feed .won{font-weight:700}
+.md{overflow-wrap:anywhere}.md>:first-child{margin-top:0}
+.md p,.md ul,.md ol,.md blockquote{margin:0 0 12px;max-width:72ch}.md ul,.md ol{padding-left:22px}
+.md h3{font-size:21px;line-height:1.25;margin:24px 0 8px}.md h4{font-size:17px;margin:18px 0 6px}
+.md pre{background:var(--bg);border-radius:8px;padding:12px 14px;overflow:auto;font-size:14px}.md code{background:var(--bg);padding:1px 4px;border-radius:4px;font-size:.9em}.md pre code{padding:0}
+.md blockquote{padding-left:14px;border-left:4px solid var(--check)}.md hr{border:0;border-top:1px solid var(--rule);margin:20px 0}
+.scroll{overflow-x:auto;margin:0 0 16px}table{border-collapse:collapse;font-size:15px;min-width:100%}
+th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1px solid var(--rule);overflow-wrap:normal}th{border-bottom:2px solid var(--ink)}
+.past{margin-top:44px}.past ul{list-style:none;padding:0;margin:10px 0 0;border-top:1px solid var(--rule)}
+.past li{display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--rule);padding:5px 0}
+.past li div{flex:1;min-width:0}.past li div>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.past strong{font-weight:600}.past small{color:var(--soft);font-size:14px}
+@media(max-width:860px){.cols{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:560px){.wrap{padding:16px 14px 60px}.lane{grid-template-columns:118px minmax(0,1fr)}.who{font-size:14.5px}#now{font-size:21px}.answer{padding:18px 16px}.bar{padding-left:12px}.past li{flex-wrap:wrap}.past li div{flex-basis:100%}}
+@media(prefers-reduced-motion:no-preference){.b.open{animation:p 1.4s ease-in-out infinite alternate}@keyframes p{to{filter:brightness(1.13)}}}
 </style>
 </head>
 <body>
 <div class="wrap">
-<header><h1>Swarm</h1><p>AI agents that elect their own leader. Built by Avani Singh.</p></header>
+<header><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><h1>Swarm</h1><p>AI models that elect a leader and work as a team. Built by Avani Singh.</p></header>
 <form id="form">
-<textarea id="task" aria-label="Task" placeholder="What should the agents work on? Say what you want, who it is for and any limits."></textarea>
-<div class="bar"><span id="info"></span>
-<label>Mode <select id="mode"><option value="auto">Auto: match the task</option><option value="fast">Fast: start with the first 3</option><option value="careful">Careful: wait up to 3 minutes for all</option></select></label>
-<button type="button" class="plain" id="demo">Try with fake agents</button>
-<button type="button" id="stop" hidden>Stop</button>
+<textarea id="task" maxlength="8000" aria-label="Task" placeholder="What should the team work on?"></textarea>
+<div class="bar">
+<select id="mode" aria-label="Mode"><option value="auto">Auto: match the task</option><option value="fast">Fast: start with the first 3</option><option value="careful">Careful: check twice</option></select>
+<button type="button" class="text" id="toggle" aria-expanded="false" aria-controls="models">Models</button><span class="gap"></span>
+<button type="button" class="text" id="demo">Try a free demo</button>
+<button type="button" class="line" id="stop" hidden>Stop</button>
 <button class="main" id="go">Run</button></div>
 </form>
-<details class="models" id="models"><summary>Models</summary>
-<ul id="agents"></ul>
-<form id="add"><select id="provider" aria-label="Provider"></select>
-<input type="password" id="key" autocomplete="off" aria-label="API key">
-<button id="find">Find models</button></form>
-<p id="hint"></p><p id="found" role="status"></p></details>
+<section id="models" hidden><h2>Models</h2><ul id="agents"></ul>
+<form id="add"><select id="provider" aria-label="Provider"></select><input type="password" id="key" autocomplete="off" aria-label="API key"><button class="line" id="find">Find models</button></form>
+<p id="hint"></p><p id="found" role="status"></p></section>
 <p class="msg" id="msg" role="alert" hidden></p>
-<ol class="steps" id="steps"></ol>
-<section class="live">
-<div><div class="floor" id="floor"><svg id="lines" aria-hidden="true"></svg></div>
-<p class="key"><b></b> has voted. Click an agent to see only what it said.</p></div>
-<div><div class="feedhead"><h2 id="feedtitle">What happened</h2><button class="plain" id="all" hidden>Show everyone</button></div>
-<div class="feed" id="feed" tabindex="0" aria-label="Events"></div></div>
-</section>
-<section class="answer" id="answer" hidden><div class="top"><h2>Final answer</h2><button id="copy">Copy</button></div><div class="md" id="final"></div></section>
+<p id="now" aria-live="polite"></p>
+<section class="lanes" id="lanes" aria-label="What each model is doing"></section>
+<p class="legend" id="legend"></p>
+<div class="cols">
+<section class="answer" id="answer" hidden><div class="head"><h2>Answer</h2><button class="line" id="copy">Copy</button></div><p id="checking" hidden></p><div class="md" id="final"></div></section>
+<section id="log" hidden><div class="head"><h2 id="feedtitle">What happened</h2><button class="text" id="all" hidden>Show everyone</button></div><div id="feed" tabindex="0" aria-label="Events"></div></section>
+</div>
 <section class="past"><h2>Past runs</h2><ul id="runs"></ul></section>
 </div>
 <script>
-const $=id=>document.getElementById(id), STEPS=["Pitch","Vote","Plan","Work","Review","Check","Answer"];
-const STEP={pitch:0,vote:1,leader:1,plan:2,work:3,review:4,draft:5,critic:5};
-const DOING={pitch:"writing its pitch",vote:"voting",plan:"making the plan",work:"working",review:"reviewing the work",final:"writing the draft",critic:"checking the draft","final revision":"writing the answer"};
-let S,seen={job:0,n:0},playing=0,finalText="",online=true;
+const HOSTED=__HOSTED__,$=id=>document.getElementById(id);
+const LABEL={quick:"Reading",pitch:"Pitch",vote:"Vote",plan:"Plan",work:"Work",review:"Review",final:"Write",critic:"Check",recheck:"Second check",busy:"Waiting"};
+const DOING={quick:"reading the task",pitch:"pitching",vote:"voting",plan:"making the plan",work:"working",review:"reviewing the work",final:"writing the answer",critic:"checking the draft",recheck:"doing a second check"};
+let S,playing=0,seen={job:0,n:0},live=null,online=true,clock=0;
 const esc=t=>String(t).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-
 function inline(t){
   const codes=[];
   t=esc(t).replace(/`([^`]+)`/g,(_,c)=>"\u0001"+(codes.push(c)-1)+"\u0001");
@@ -794,172 +891,308 @@ function md(text){
   }
   return out.join("");
 }
+$("legend").innerHTML=[["pitch","Pitch"],["vote","Vote"],["plan","Leading"],["work","Work"],["critic","Checking"],["busy","Waiting for a busy model"]].map(([c,t])=>`<span><i class="${c}"></i>${t}</span>`).join("");
 
 function reset(names=[]){
-  S={names,seats:{},votes:{},leader:"",jobs:{},step:-1,only:"",done:false};
-  names.forEach(n=>S.seats[n]={state:"",what:"ready",got:0,voted:false});
-  $("floor").querySelectorAll(".seat").forEach(e=>e.remove());
-  $("feed").replaceChildren();$("answer").hidden=true;$("msg").hidden=true;$("all").hidden=true;
-  $("feedtitle").textContent="What happened";draw();
+  S={names:[],lanes:{},leader:"",only:"",t:0,done:false,running:false,final:"",events:[],calls:0};names.forEach(lane);
+  $("feed").replaceChildren();$("log").hidden=$("answer").hidden=$("msg").hidden=$("all").hidden=$("checking").hidden=true;$("feedtitle").textContent="What happened";draw();
 }
-function seat(n){if(!S.seats[n]){S.names.push(n);S.seats[n]={state:"",what:"ready",got:0,voted:false}}return S.seats[n]}
-function places(){
-  const p={},round=S.names.filter(n=>n!=S.leader),small=$("floor").clientWidth<520;
-  round.forEach((n,i)=>{const a=-Math.PI/2+i*2*Math.PI/round.length+(round.length==2?Math.PI/2:0);
-    p[n]=[50+(small?35:38)*Math.cos(a),50+40*Math.sin(a)]});
-  if(S.leader)p[S.leader]=[50,50];return p;
+function lane(n){if(!S.lanes[n]){S.names.push(n);S.lanes[n]={blocks:[],what:"",pts:null,away:false}}return S.lanes[n]}
+const close=(l,t)=>{const b=l.blocks.at(-1);if(b&&b.e==null)b.e=t};
+const openB=l=>{const b=l.blocks.at(-1);return b&&b.e==null?b:null};
+const stage=s=>s=="final revision"?"final":s;
+const list=a=>a.length<3?a.join(" and "):a.slice(0,2).join(", ")+" and "+(a.length-2)+" more";
+function sentence(){
+  if(!S.names.length)return HOSTED?"Add your own API key under Models, or try the free demo.":"";
+  if(!S.running)return S.note||(S.done?"":S.names.length+" models ready.");
+  const by={};S.names.forEach(n=>{const b=openB(S.lanes[n]);if(b&&b.k!="busy")(by[b.k]??=[]).push(n)});
+  const k=["recheck","final","plan","review","critic","work","vote","pitch","quick"].find(k=>by[k]);
+  const slow=S.names.filter(n=>openB(S.lanes[n])?.k=="busy");
+  return k?`${list(by[k])} ${by[k].length>1?"are":"is"} ${DOING[k]}.`:slow.length?`Waiting for ${list(slow)}, which ${slow.length>1?"are":"is"} busy.`:"Starting.";
 }
 function draw(){
-  const P=places(),box=$("floor");
-  S.names.forEach(n=>{
-    const s=S.seats[n];let e=[...box.querySelectorAll(".seat")].find(x=>x.dataset.n==n);
-    if(!e){e=document.createElement("button");e.type="button";e.dataset.n=n;e.onclick=()=>filter(S.only==n?"":n);box.append(e)}
-    e.className="seat "+s.state+(n==S.leader?" leader":"")+(s.voted?" voted":"")+(S.only==n?" picked":"");
-    e.style.left=P[n][0]+"%";e.style.top=P[n][1]+"%";
-    e.innerHTML=`<span class="name">${esc(n)}</span><span class="what">${esc(n==S.leader&&!s.state?"leader":s.what)}</span>`+(s.pts!=null?`<span class="pts">${s.pts} points</span>`:s.got?`<span class="tally" role="img" aria-label="${s.got} votes">${"<i></i>".repeat(s.got)}</span>`:"");
+  const box=$("lanes"),end=Math.max(S.t,8),order=S.leader?[S.leader,...S.names.filter(n=>n!=S.leader)]:S.names;
+  order.forEach((n,i)=>{
+    const l=S.lanes[n];let e=[...box.children].find(x=>x.dataset.n==n);
+    if(!e){e=document.createElement("div");e.dataset.n=n;e.innerHTML='<button type="button" class="who"></button><div class="track"></div>';e.firstChild.onclick=()=>filter(S.only==n?"":n);box.append(e)}
+    if(box.children[i]!=e)box.insertBefore(e,box.children[i]||null);
+    e.className="lane"+(n==S.leader?" leader":"")+(l.away?" dim":"")+(S.only==n?" picked":"");
+    const b=openB(l),sub=[n==S.leader?"Leader":"",l.pts!=null?l.pts+" points":"",n==S.leader?"":b?(b.k=="busy"?"busy, still trying":DOING[b.k]||""):l.what].filter(Boolean).join(", ");
+    const h=esc(n)+(sub?`<small>${esc(sub)}</small>`:"");if(e.firstChild.innerHTML!=h)e.firstChild.innerHTML=h;
+    const tr=e.lastChild;while(tr.children.length>l.blocks.length)tr.lastChild.remove();
+    l.blocks.forEach((b,j)=>{let d=tr.children[j];if(!d){d=document.createElement("button");d.type="button";d.onclick=()=>{filter(n);if(b.item){b.item.open=true;b.item.scrollIntoView({block:"nearest",behavior:"smooth"})}};tr.append(d)}
+      const w=((b.e??S.t)-b.s)/end*100,px=w/100*tr.clientWidth;d.className="b "+b.k+(b.e==null?" open":"")+(px<46?" tiny":"");d.style.left=b.s/end*100+"%";d.style.width=w+"%";
+      d.textContent=LABEL[b.k]||b.k;d.title=`${n}: ${LABEL[b.k]||b.k}, ${Math.max(1,Math.round((b.e??S.t)-b.s))} s`});
   });
-  const W=box.clientWidth,H=box.clientHeight,xy=n=>[P[n][0]*W/100,P[n][1]*H/100];let d="";
-  const line=(a,b,c)=>{const[x,y]=xy(a),[u,v]=xy(b),mx=(x+u)/2+(v-y)*.14,my=(y+v)/2-(u-x)*.14;d+=`<path class="${c}" d="M${x} ${y}Q${mx} ${my} ${u} ${v}"/>`};
-  if(!S.leader)Object.entries(S.votes).forEach(([a,b])=>P[a]&&P[b]&&line(a,b,""));
-  else S.names.forEach(n=>n!=S.leader&&Object.values(S.jobs).some(j=>j.worker==n)&&line(S.leader,n,S.seats[n].state=="working"?"on":"job"));
-  $("lines").innerHTML=d;
-  $("steps").innerHTML=STEPS.map((t,i)=>`<li class="${S.done||i<S.step?"ok":i==S.step?"now":""}"${!S.done&&i==S.step?' aria-current="step"':""}>${t}</li>`).join("");
+  [...box.children].forEach(e=>S.lanes[e.dataset.n]||e.remove());
+  const t=sentence();if($("now").textContent!=t)$("now").textContent=t;
 }
 function filter(n){
-  S.only=n;$("all").hidden=!n;$("feedtitle").textContent=n?"What "+n+" said":"What happened";
+  S.only=n;$("all").hidden=!n;$("feedtitle").textContent=n?n:"What happened";
   [...$("feed").children].forEach(e=>e.hidden=!!n&&e.dataset.who!=n);draw();
 }
-function add(who,title,body){
-  const box=$("feed"),low=box.scrollHeight-box.scrollTop-box.clientHeight<60;
-  const e=document.createElement(body?"details":"p");e.dataset.who=who;
-  if(body)e.innerHTML=`<summary>${title}</summary><div class="md">${md(body)}</div>`;else e.innerHTML=title;
-  e.hidden=!!S.only&&S.only!=who;box.append(e);if(low)box.scrollTop=box.scrollHeight;
+function add(who,title,body,cls){
+  const box=$("feed"),low=box.scrollHeight-box.scrollTop-box.clientHeight<60,e=document.createElement(body?"details":"p");
+  $("log").hidden=false;e.dataset.who=who;e.className=cls||"";
+  e.innerHTML=body?`<summary>${title}</summary><div class="md">${md(body)}</div>`:title;
+  e.hidden=!!S.only&&S.only!=who;box.append(e);if(low)box.scrollTop=box.scrollHeight;return e;
 }
-function log({who,stage,text}){
-  if(stage=="level")return add("","<strong>The agents</strong> "+esc(text));
-  const s=seat(who),w="<strong>"+esc(who)+"</strong>",[kind,part]=stage.split(" ");
-  S.step=kind in STEP?STEP[kind]:S.step;
-  if(kind=="pitch"){s.what="has pitched";add(who,w+" made its pitch",text)}
-  else if(kind=="vote"){
-    const to=S.names.filter(n=>text.startsWith(n+" - "))[0]||text.split(" - ")[0];
-    S.votes[who]=to;s.voted=true;s.what="liked "+to;if(S.seats[to])S.seats[to].got++;
-    add(who,w+" liked <strong>"+esc(to)+"</strong> best",text.slice(to.length+3)||"No reason given.")}
-  else if(kind=="leader"){S.leader=who;let pts=null;try{pts=JSON.parse(text.split("points: ")[1])}catch{}
-    if(pts)for(const n in pts)if(S.seats[n])S.seats[n].pts=pts[n];
-    S.names.forEach(n=>{if(S.seats[n].state!="out")S.seats[n].what="waiting"});add(who,w+` was elected leader with ${pts?pts[who]+" points":s.got+" vote"+(s.got==1?"":"s")}`);$("feed").lastChild.className="won"}
-  else if(kind=="plan"){
-    S.leader=who;S.jobs={};let list=[];try{list=JSON.parse(text)}catch{}
-    list.forEach(j=>{S.jobs[j.id]=j;if(S.seats[j.worker])S.seats[j.worker].what="has part "+list.filter(x=>x.worker==j.worker).map(x=>x.id).join(", ")});
-    add(who,w+` split the task into ${list.length} parts`,list.map(j=>`- **Part ${j.id}, ${j.worker}:** ${j.task}`).join("\n")||text)}
-  else if(kind=="work"){s.what="finished part "+part;add(who,w+" finished part "+esc(part),text)}
-  else if(kind=="review"){
-    let r=null;try{r=JSON.parse(text)}catch{}
-    if(r)add(who,w+" sent back part "+esc(Object.keys(r).join(", ")),Object.entries(r).map(([k,v])=>`**Part ${k}:** ${v}`).join("\n\n"));
-    else add(who,w+(text=="all approved"?" approved all the work":" could not finish the review, so the critics will check it"))}
-  else if(kind=="late"){s.state="";s.away=false;s.what="joined as a checker";add(who,w+" "+esc(text))}
-  else if(kind=="draft")add(who,w+" has a draft ready",text);
-  else if(kind=="critic"){s.what="checked the draft";add(who,w+" criticised the draft",text)}
+function log({who,stage:st,text}){
+  if(st=="level")return add("","The models "+esc(text));
+  const l=lane(who),w="<strong>"+esc(who)+"</strong>",[kind,part]=st.split(" ");let it,k=kind;
+  if(kind=="pitch")it=add(who,w+" made its pitch",text);
+  else if(kind=="quick"){it=add(who,w+" "+esc(text));S.quick=who}
+  else if(kind=="vote"){const to=S.names.filter(n=>text.startsWith(n+" - "))[0]||text.split(" - ")[0];l.what="liked "+to+" best";it=add(who,w+" liked <strong>"+esc(to)+"</strong> best",text.slice(to.length+3)||"No reason given.")}
+  else if(kind=="leader"){S.leader=who;S.names.forEach(n=>S.lanes[n].what="");let p=null;try{p=JSON.parse(text.split("points: ")[1])}catch{}
+    if(p)for(const n in p)if(S.lanes[n])S.lanes[n].pts=p[n];return add(who,w+" was elected leader"+(p?` with ${p[who]} points`:""),"","won")}
+  else if(kind=="plan"){S.leader=who;let a=[];try{a=JSON.parse(text)}catch{}
+    a.forEach(j=>{if(S.lanes[j.worker])S.lanes[j.worker].what="has part "+a.filter(x=>x.worker==j.worker).map(x=>x.id).join(", ")});
+    it=add(who,w+` split the task into ${a.length} parts`,a.map(j=>`- **Part ${j.id}, ${j.worker}:** ${j.task}`).join("\n")||text)}
+  else if(kind=="work"){l.what="finished part "+part;it=add(who,w+" finished part "+esc(part),text)}
+  else if(kind=="review"){let r=null;try{r=JSON.parse(text)}catch{}
+    it=r?add(who,w+" sent back part "+esc(Object.keys(r).join(", ")),Object.entries(r).map(([k,v])=>`**Part ${k}:** ${v}`).join("\n\n")):add(who,w+(text=="all approved"?" approved all the work":" could not finish the review, so the checkers will do it"))}
+  else if(kind=="late"){l.away=false;l.what="joined as a checker";return add(who,w+" "+esc(text))}
+  else if(kind=="draft"){k="final";it=add(who,w+" has a draft ready",text)}
+  else if(kind=="critic"){l.what="checked the draft";it=add(who,w+" checked the draft",text)}
+  else if(kind=="recheck"){l.what="did a second check";it=add(who,w+(/^\W*OK\b/i.test(text)&&text.length<40?" did a second check and found nothing serious":" did a second check and found problems"),text)}
+  else if(kind=="revised"){k="final";it=add(who,w+" corrected the answer after the second check")}
+  const b=l.blocks.findLast(b=>b.k==k&&!b.item);if(b)b.item=it;
 }
+function show(t){S.final=t;$("final").innerHTML=md(t);$("answer").hidden=false;$("copy").textContent="Copy"}
+const took=s=>(s>59?Math.floor(s/60)+" min ":"")+s%60+" s";
 function apply(e){
-  if(e.type=="start"){reset();$("task").value=e.task}
-  else if(e.type=="agents")reset(e.names);
+  if(e.type=="ping"){S.calls=e.calls;S.t=Math.max(S.t,e.t);return}
+  if(e.t!=null)S.t=Math.max(S.t,e.t);
+  if(e.type=="start"){reset();S.running=true;$("task").value=e.task}
+  else if(e.type=="agents"){const r=S.running;reset(e.names);S.running=r}
   else if(e.type=="log")log(e);
-  else if(e.type=="out"){const s=seat(e.who);s.state="out";s.away=true;s.what=e.what;add(e.who,"<strong>"+esc(e.who)+"</strong> "+esc(e.text))}
-  else if(e.type=="status"){
-    const s=seat(e.who);
-    if(e.state=="idle"){s.state="";if(/^(writing|voting|making|working|reviewing|checking|busy)/.test(s.what))s.what="waiting"}
-    else{s.state=e.state;s.what=e.state=="busy"?"busy, trying again in "+e.stage+"s":DOING[e.stage]||"working";
-      const k={final:5,"final revision":6}[e.stage]??STEP[e.stage];if(e.state=="working"&&k>=0)S.step=k}}
+  else if(e.type=="status"){const l=lane(e.who);close(l,S.t);if(e.state!="idle"){l.blocks.push({k:e.state=="busy"?"busy":stage(e.stage),s:S.t,e:null})}}
+  else if(e.type=="out"){const l=lane(e.who);l.away=e.what=="not available";l.what=e.what;add(e.who,"<strong>"+esc(e.who)+"</strong> "+esc(e.text))}
   else if(e.type=="note"){const n=S.names.filter(n=>e.text.includes(n)).sort((a,b)=>b.length-a.length)[0]||"";add(n,esc(e.text))}
-  else if(e.type=="done"){finish(e.final);runs();if(e.seconds!=null)$("info").dataset.t=`Finished in ${e.seconds>59?Math.floor(e.seconds/60)+" min ":""}${e.seconds%60} s with ${e.calls} calls`}
-  else if(e.type=="error"){$("msg").textContent=e.text;$("msg").hidden=false;S.names.forEach(n=>S.seats[n].state="");runs()}
+  else if(e.type=="answer"){show(e.final);if(e.waiting.length){$("checking").textContent=`You can read this now. ${list(e.waiting)} ${e.waiting.length>1?"are":"is"} still doing a second check, and the answer will update if they find a problem.`;$("checking").hidden=false}}
+  else if(e.type=="done")end(e.final,e.seconds!=null?`Finished in ${took(e.seconds)} with ${e.calls} calls.`:"Finished.",e.waited);
+  else if(e.type=="error"){fail(Error(e.text));stopLanes();S.note="Stopped."}
 }
-function finish(t){
-  finalText=t;S.done=true;S.names.forEach(n=>Object.assign(S.seats[n],S.seats[n].away?{state:"out",what:"did not arrive"}:{state:"",what:"done"}));
-  $("final").innerHTML=md(t);$("answer").hidden=false;$("copy").textContent="Copy";draw();
-}
+function stopLanes(){S.running=false;S.names.forEach(n=>close(S.lanes[n],S.t))}
+function end(t,note,waited){stopLanes();S.done=true;S.note=note;$("checking").hidden=true;if(waited){$("checking").textContent=waited;$("checking").hidden=false}show(t);S.names.forEach(n=>{const l=S.lanes[n];if(S.quick&&S.quick!=n)l.what="not needed";else if(l.what=="running late"){l.away=true;l.what="did not answer in time"}});draw()}
 async function api(path,body){
-  const r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});
-  const d=await r.json();if(!r.ok)throw Error(d.error);return d;
+  const r=await fetch(HOSTED?"/":path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(HOSTED?{action:path.slice(1),...body}:body)}:{});
+  const d=await r.json().catch(()=>({error:"The site did not answer properly. Try again."}));if(!r.ok)throw Error(d.error);return d;
 }
-function fail(e){$("msg").textContent=e.message=="Failed to fetch"||e instanceof TypeError?"The swarm isn't running. Start it again in Terminal, then reload this page.":e.message;$("msg").hidden=false}
+function fail(e){$("msg").textContent=e instanceof TypeError?(HOSTED?"Can't reach the site. Check your connection and try again.":"The swarm isn't running. Start it again in Terminal, then reload this page."):e.message;$("msg").hidden=false}
+function busyUI(on){$("go").disabled=$("demo").disabled=$("find").disabled=on;$("stop").hidden=!on;if(!on)$("stop").disabled=false}
+setInterval(()=>{if(S.running){S.t+=.25;draw()}},250);
+
+/* saved in this browser, for the hosted site */
+const box={get(k,d){try{return JSON.parse(localStorage.getItem("swarm-"+k))??d}catch{return d}},set(k,v){try{localStorage.setItem("swarm-"+k,JSON.stringify(v));return true}catch{return false}}};
+const START=__AGENTS__,mine=()=>box.get("agents",START),keys=()=>box.get("keys",{});
+
 async function poll(){
-  try{
-    const d=await api(`/state?job=${seen.job}&since=${seen.n}`);
+  try{const d=await api(`/state?job=${seen.job}&since=${seen.n}`);
     if(!online){online=true;$("msg").hidden=true}
-    if(d.running&&playing){playing=0}
-    if(!playing){
-      if(d.events.length){d.events.forEach(apply);draw()}
-      seen={job:d.job,n:d.from+d.events.length};
-      $("go").disabled=$("demo").disabled=d.running;$("stop").hidden=!d.running;if(!d.running)$("stop").disabled=false;
-      if(d.running)$("info").textContent=$("stop").disabled?"Stopping when the current replies arrive":`${d.calls} of ${d.max} calls used`;
-      else if($("info").dataset.t)$("info").textContent=$("info").dataset.t;
-    }
+    if(d.running)playing=0;
+    if(!playing){const first=seen.job==0&&!d.running;if(d.events.length&&!first){d.events.forEach(apply);if(d.running)S.t=Math.max(S.t,d.t);draw();if(["done","error"].includes(d.events.at(-1).type))runs()}
+      seen={job:d.job,n:d.from+d.events.length};busyUI(d.running)}
   }catch(e){if(online){online=false;fail(e)}}
   setTimeout(poll,500);
 }
+async function stream(body){
+  live=new AbortController();busyUI(true);let last="",events=[];
+  try{
+    const r=await fetch("/",{method:"POST",signal:live.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"run",...body})});
+    if(!r.ok)throw Error((await r.json().catch(()=>({}))).error||"The site is busy. Try again in a minute.");
+    const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let buf="";
+    for(;;){const{value,done}=await rd.read();if(done)break;buf+=value;const L=buf.split("\n");buf=L.pop();for(const x of L)if(x){const e=JSON.parse(x);apply(e);last=e.type;if(e.type!="ping")events.push(e)}draw()}
+    if(last!="done"&&last!="error"){if(S.final)end(S.final,"Finished.","The connection closed before the second check was done.");else throw Error("The connection closed before the team finished. Try Fast mode.")}
+  }catch(e){stopLanes();S.note="Stopped.";fail(e.name=="AbortError"?Error("You stopped this run."):e)}
+  if(S.final&&events.length){const d=new Date(),id=d.toISOString();let a=[{id,title:body.task,demo:body.demo,events,final:S.final},...box.get("runs",[])].slice(0,15);while(a.length&&!box.set("runs",a))a.pop();runs()}
+  live=null;busyUI(false);draw();
+}
 async function run(demo){
-  playing=0;const task=$("task").value.trim()||(demo?"Plan a hackathon for 100 students":"");$("msg").hidden=true;
+  playing=0;$("msg").hidden=true;const task=$("task").value.trim()||(demo?"Plan a hackathon for 100 students":"");
   if(!task){fail(Error("Write a task first."));return $("task").focus()}
-  try{await api("/run",{task,demo,mode:$("mode").value})}catch(e){fail(e)}
+  const mode=$("mode").value;
+  if(!HOSTED)return api("/run",{task,demo,mode}).catch(fail);
+  const k=keys(),agents=mine().filter(a=>!a.off&&k[a.from]).map(({name,model,from})=>({name,model,from}));
+  if(!demo&&agents.length<2){panel(true);return fail(Error("Real runs need at least 2 models. Add your own API key under Models, or try the free demo."))}
+  stream({task,demo,mode,agents:demo?[]:agents,keys:demo?{}:k});
+}
+/* older runs have no timings, so spread their steps out evenly */
+function timed(ev){
+  if(ev.some(e=>e.t!=null))return ev;
+  const kindOf=e=>({draft:"final",leader:"",level:"",late:"",revised:"final"})[e.stage.split(" ")[0]]??e.stage.split(" ")[0];
+  const out=[];let t=0;
+  for(let i=0;i<ev.length;){const k=kindOf(ev[i]);if(!k){out.push({...ev[i++],t});continue}
+    const g=[];while(i<ev.length&&kindOf(ev[i])==k&&!g.some(x=>x.who==ev[i].who))g.push(ev[i++]);
+    g.forEach(e=>out.push({type:"status",who:e.who,state:"working",stage:k,t}));t+=4;g.forEach(e=>out.push({type:"status",who:e.who,state:"idle",t},{...e,t}))}
+  return out;
+}
+async function openRun(id,replay){
+  if(!$("stop").hidden)return fail(Error("Wait for this run to finish, or stop it first."));
+  const me=playing=Date.now();let d;
+  try{d=HOSTED?box.get("runs",[]).find(r=>r.id==id):await api("/runs/"+id)}catch(e){return fail(e)}
+  if(!d||me!=playing)return;
+  const ev=timed(d.events).filter(e=>!["done","error","answer","start"].includes(e.type)),total=ev.at(-1)?.t||1;
+  reset(d.names||[]);$("task").value=d.task??d.title??"";
+  if(!replay){ev.forEach(apply);end(d.final,"");return $("answer").scrollIntoView({behavior:"smooth",block:"start"})}
+  $("now").scrollIntoView({behavior:"smooth",block:"start"});$("msg").textContent="Replaying a past run. No calls are being used.";$("msg").hidden=false;
+  const speed=Math.max(1,total/22),t0=performance.now();let i=0;S.running=true;const keep=()=>{S.running=true};
+  while(i<ev.length){if(me!=playing)return;const t=(performance.now()-t0)/1000*speed;while(i<ev.length&&(ev[i].t||0)<=t){const m=$("msg").textContent;apply(ev[i++]);keep();$("msg").textContent=m;$("msg").hidden=false}S.t=Math.max(S.t,Math.min(t,total));draw();await new Promise(r=>setTimeout(r,120))}
+  $("msg").hidden=true;end(d.final,"Replay finished.");
 }
 async function runs(){
-  const list=await api("/runs").catch(()=>[]);
-  $("runs").innerHTML=list.map(r=>{const m=r.id.match(/(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/),d=new Date(m[1],m[2]-1,m[3],m[4],m[5]);
-    return `<li><div><strong>${esc(r.title||"Untitled")}</strong><small>${d.toLocaleString([],{dateStyle:"medium",timeStyle:"short"})}${r.demo?", fake agents":""}</small></div><button data-id="${r.id}" class="plain">Open</button><button data-id="${r.id}" data-play="1">Replay</button></li>`}).join("")||"<li>Your finished runs will appear here.</li>";
+  const a=HOSTED?box.get("runs",[]):await api("/runs").catch(()=>[]);
+  const when=id=>{const m=id.match(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/);return(m?new Date(m[1],m[2]-1,m[3],m[4],m[5]):new Date(id)).toLocaleString([],{dateStyle:"medium",timeStyle:"short"})};
+  $("runs").innerHTML=a.map(r=>`<li><div><strong>${esc(r.title||"Untitled")}</strong><small>${when(r.id)}${r.demo?", demo":""}</small></div><button data-id="${esc(r.id)}" class="text">Open</button><button data-id="${esc(r.id)}" class="text" data-play="1">Replay</button></li>`).join("")||"<li>Your finished runs will appear here.</li>";
 }
-async function open(id,replay){
-  if(!$("stop").hidden)return fail(Error("Wait for this run to finish, or stop it first."));
-  const me=playing=Date.now();
-  let d;try{d=await api("/runs/"+id)}catch(e){return fail(e)}
-  if(me!=playing)return;
-  reset(d.names);if(d.task)$("task").value=d.task;
-  if(!replay){d.events.forEach(apply);finish(d.final);return $("answer").scrollIntoView({behavior:"smooth"})}
-  $("steps").scrollIntoView({behavior:"smooth"});
-  $("msg").textContent="Replaying a past run. No calls are being used.";$("msg").hidden=false;
-  for(const e of d.events){
-    const k=e.stage.split(" ")[0];if(k=="level"){apply(e);continue}seat(e.who).state="working";S.seats[e.who].what=DOING[k=="draft"?"final":k]||"voting";S.step=STEP[k]??S.step;draw();
-    await new Promise(r=>setTimeout(r,k=="work"||k=="draft"?1500:k=="leader"?600:1000));
-    if(me!=playing)return;
-    S.seats[e.who].state="";apply(e);draw();
-  }
-  finish(d.final);$("msg").textContent="Replay finished.";
-}
-$("form").onsubmit=e=>{e.preventDefault();run(false)};
-$("demo").onclick=()=>run(true);
-$("stop").onclick=()=>{$("stop").disabled=true;api("/stop",{task:""}).catch(fail)};
-$("all").onclick=()=>filter("");
-$("copy").onclick=()=>navigator.clipboard.writeText(finalText).then(()=>$("copy").textContent="Copied");
-$("runs").onclick=e=>{const b=e.target.closest("button");if(b)open(b.dataset.id,b.dataset.play)};
-$("task").onkeydown=e=>{if(e.key=="Enter"&&(e.metaKey||e.ctrlKey)&&!$("go").disabled)run(false)};
-addEventListener("resize",()=>draw());
 const LINKS={Google:"https://aistudio.google.com/apikey",Groq:"https://console.groq.com/keys",Mistral:"https://console.mistral.ai/api-keys",OpenRouter:"https://openrouter.ai/settings/keys",NVIDIA:"https://build.nvidia.com/settings/api-keys"};
 const NOTE={Mistral:"Free plan, no card needed when last checked.",OpenRouter:"One key opens many free models, but only 50 free requests a day in total.",NVIDIA:"Free to try. Has open models from many companies."};
 let T={agents:[],providers:[]};
 async function team(first){
-  T=await api("/team").catch(()=>T);const on=T.agents.filter(a=>a.on);
-  $("info").dataset.t=T.error||(on.length>1?on.length+" agents ready":"Switch on at least 2 agents under Models");
-  if($("go").disabled==false)$("info").textContent=$("info").dataset.t;
-  $("models").querySelector("summary").textContent=`Models (${on.length} on)`;
+  if(HOSTED){const k=keys();T={agents:mine().filter(a=>k[a.from]).map(a=>({...a,on:!a.off})),providers:Object.keys(LINKS).map(n=>({name:n,key:!!k[n]}))}}
+  else T=await api("/team").catch(()=>T);
+  const on=T.agents.filter(a=>a.on);if(T.error)fail(Error(T.error));
+  $("toggle").textContent=`Models (${on.length})`;
   $("agents").innerHTML=T.agents.map(a=>`<li><label title="${esc(a.model)}"><input type="checkbox" data-n="${esc(a.name)}"${a.on?" checked":""}>${esc(a.name)}<small>${esc(a.from)}</small></label></li>`).join("");
-  if(first)$("provider").innerHTML=[...T.providers].sort((a,b)=>a.key-b.key).map(p=>`<option>${p.name}</option>`).join("");
-  if(!S.done&&S.step<0)reset(on.map(a=>a.name));hint();
+  if(first)$("provider").innerHTML=T.providers.map(p=>`<option>${p.name}</option>`).join("");
+  if(!S.done&&!S.running&&!S.t)reset(on.map(a=>a.name));hint();
 }
 function hint(){const p=$("provider").value,has=T.providers.find(x=>x.name==p)?.key;
   $("key").placeholder=has?"Key already saved. Leave empty to use it":"Paste your "+p+" key";
-  $("hint").innerHTML=(has?"":`<a href="${LINKS[p]||"#"}" target="_blank" rel="noopener noreferrer">Get a ${p} key</a>. ${NOTE[p]||""} `)+"The key is saved only in the .env file on this computer."}
+  $("hint").innerHTML=(has?"":`<a href="${LINKS[p]||"#"}" target="_blank" rel="noopener noreferrer">Get a ${p} key</a>. ${NOTE[p]||""} `)+(HOSTED?"Your key is saved in this browser only. It is sent through this site to "+p+" when you run a task, and the site doesn't store it. Don't use a shared computer. "+(has?'<button type="button" class="text" id="forget">Remove this key</button>':""):"The key is saved only in the .env file on this computer.");
+  if($("forget"))$("forget").onclick=()=>{const k=keys();delete k[p];box.set("keys",k);team()}}
+function panel(on){$("models").hidden=!on;$("toggle").setAttribute("aria-expanded",on)}
+$("toggle").onclick=()=>panel($("models").hidden);
 $("provider").onchange=()=>{$("found").textContent="";hint()};
-$("agents").onchange=async e=>{try{await api("/models",{name:e.target.dataset.n,off:!e.target.checked})}catch(x){fail(x)}team()};
-$("add").onsubmit=async e=>{e.preventDefault();const b=$("find");b.disabled=true;$("found").textContent="Testing models. This can take a few minutes.";
-  try{const d=await api("/models",{provider:$("provider").value,key:$("key").value});$("key").value="";
+$("agents").onchange=async e=>{const name=e.target.dataset.n,off=!e.target.checked;if(HOSTED)box.set("agents",mine().map(a=>a.name==name?{...a,off}:a));else try{await api("/models",{name,off})}catch(x){fail(x)}team()};
+$("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=$("provider").value;b.disabled=true;$("found").textContent="Testing models. This can take a few minutes.";
+  try{const key=$("key").value.trim()||(HOSTED?keys()[provider]||"":"");const d=await api("/models",HOSTED?{provider,key,agents:mine().map(({name,model})=>({name,model}))}:{provider,key});$("key").value="";
+    if(HOSTED){box.set("keys",{...keys(),[provider]:key});box.set("agents",[...mine(),...d.entries.map(a=>({name:a.name,model:a.model,from:provider}))])}
     $("found").textContent=(d.added.length?"Added "+d.added.join(" and ")+".":"No new models passed the test.")+(d.notes.length?" Not added: "+d.notes.join("; ")+".":"")}
-  catch(x){$("found").textContent=x instanceof TypeError?"The swarm isn't running. Start it again in Terminal.":x.message}
+  catch(x){$("found").textContent=x instanceof TypeError?"Can't connect. Try again.":x.message}
   b.disabled=false;team()};
-(async()=>{reset();await team(true);runs();poll();
-})();
+$("form").onsubmit=e=>{e.preventDefault();run(false)};$("demo").onclick=()=>run(true);
+$("stop").onclick=()=>{$("stop").disabled=true;if(HOSTED)live?.abort();else api("/stop",{task:""}).catch(fail)};
+$("all").onclick=()=>filter("");
+$("copy").onclick=()=>navigator.clipboard.writeText(S.final).then(()=>$("copy").textContent="Copied");
+$("runs").onclick=e=>{const b=e.target.closest("button");if(b)openRun(b.dataset.id,b.dataset.play)};
+$("task").onkeydown=e=>{if(e.key=="Enter"&&(e.metaKey||e.ctrlKey)&&!$("go").disabled)run(false)};
+addEventListener("resize",()=>draw());
+(async()=>{reset();await team(true);runs();if(!HOSTED)poll()})();
 </script>
 </body>
 </html>"""
+
+
+def page(hosted):
+    agents = [] if not hosted else [
+        {"name": a["name"], "model": a["model"], "from": name}
+        for a in config() for name, (_, env) in PROVIDERS.items() if env == a["key_env"]]
+    return PAGE.replace("__HOSTED__", json.dumps(hosted)).replace("__AGENTS__", json.dumps(agents))
+
+
+# ---------- hosted site (Vercel) ----------
+# Visitors bring their own keys. Keys arrive with each request, go to a separate process for that
+# run and are never written down.
+
+TIME_LIMIT = 280  # the host stops a request after 300 seconds
+
+
+def check_team(data):
+    """Visitors choose models, but only from the known providers."""
+    agents, keys = [], {}
+    for a in (data.get("agents") or [])[:10]:
+        name, model, maker = str(a["name"])[:60].strip(), str(a["model"]), a["from"]
+        key = str((data.get("keys") or {}).get(maker, ""))
+        if not (re.fullmatch(r"[\w./:@ ()-]+", name) and re.fullmatch(r"[\w./:@-]{1,120}", model)
+                and re.fullmatch(r"[\w.:-]{10,300}", key)):
+            raise ValueError("One of the models or keys is not valid. Check them under Models.")
+        base, env = PROVIDERS[maker]
+        keys[env] = key
+        agents.append({"name": name, "model": model, "base_url": base, "key_env": env})
+    if len({a["name"] for a in agents}) != len(agents):
+        raise ValueError("Two models have the same name.")
+    return agents, keys
+
+
+def worker():
+    """One run in its own process: the job comes in on stdin, events go out on stdout."""
+    job = json.loads(sys.stdin.read())
+    os.chdir(tempfile.mkdtemp())
+    os.environ.update(job["keys"])
+    Job.worker, Job.agents, Job.begin, Job.running = True, job["agents"], time.time(), True
+    run = Job.run = LiveRun(swarm.MAX_CALLS)
+    emit(type="start", task=job["task"], demo=job["demo"])
+
+    def keep_alive():
+        while Job.running:
+            time.sleep(3)
+            emit(type="ping", calls=run.calls)
+            if time.time() - Job.begin > TIME_LIMIT:
+                text = Job.answer or run.draft
+                if text:
+                    emit(type="done", final=text, calls=run.calls, seconds=TIME_LIMIT, waited=
+                         "This site stops runs after 5 minutes, so the last check was not finished.")
+                else:
+                    emit(type="error", text="This took longer than the 5 minutes this site allows. "
+                         "Try Fast mode or a smaller task.")
+                os._exit(0)
+    threading.Thread(target=keep_alive, daemon=True).start()
+    work(job["task"], job["demo"], job["mode"], run)
+    os._exit(0)
+
+
+def stream(job):
+    child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        child.stdin.write(json.dumps(job).encode())
+        child.stdin.close()
+        yield from iter(child.stdout.readline, b"")
+    finally:
+        child.kill()  # the visitor pressed Stop or left
+        child.wait()
+
+
+def hosted(environ, start_response):
+    def answer(status, body, kind="application/json"):
+        start_response(status, [
+            ("Content-Type", kind + "; charset=utf-8"), ("Cache-Control", "no-store"),
+            ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src "
+             "'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'")])
+        return body if not isinstance(body, (str, dict)) else [
+            (body if isinstance(body, str) else json.dumps(body)).encode()]
+
+    if environ["REQUEST_METHOD"] in ("GET", "HEAD"):
+        return answer("200 OK", page(True), "text/html")
+    origin = urlparse(environ.get("HTTP_ORIGIN", "")).netloc
+    if environ["REQUEST_METHOD"] != "POST" or environ.get("CONTENT_TYPE") != "application/json" or (
+            origin and origin not in (environ.get("HTTP_HOST"), environ.get("HTTP_X_FORWARDED_HOST"))):
+        return answer("403 Forbidden", {"error": "Not allowed"})
+    try:
+        size = int(environ.get("CONTENT_LENGTH") or 0)
+        if size > 60_000:
+            raise ValueError("That task is too long.")
+        data = json.loads(environ["wsgi.input"].read(size))
+        if data.get("action") == "models":
+            key = str(data.get("key") or "").strip()
+            if data.get("provider") not in PROVIDERS or not re.fullmatch(r"[\w.:-]{10,300}", key):
+                raise ValueError("That doesn't look like a key. Copy it again without spaces.")
+            have = [{"name": str(a["name"]), "model": str(a["model"])} for a in data["agents"][:40]]
+            result = find_models(data["provider"], key, have)
+            return answer("400 Bad Request" if "error" in result else "200 OK", result)
+        task, demo = str(data.get("task") or "").strip()[:8000], bool(data.get("demo"))
+        agents, keys = ([], {}) if demo else check_team(data)
+        if not task or not demo and len(agents) < 2:
+            raise ValueError("Write a task and switch on at least 2 models.")
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        text = str(e) if type(e) is ValueError else "Something in that request was not valid."
+        return answer("400 Bad Request", {"error": text})
+    mode = data.get("mode") if data.get("mode") in ("fast", "careful") else "auto"
+    return answer("200 OK", stream({"task": task, "demo": demo, "mode": mode, "agents": agents,
+                                    "keys": keys}), "application/x-ndjson")
 
 
 def main():
@@ -982,4 +1215,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    worker() if "--worker" in sys.argv else main()
