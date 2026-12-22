@@ -430,12 +430,32 @@ PROVIDERS = {
     "Mistral": ("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
     "OpenRouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     "NVIDIA": ("https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY"),
+    "ChatGPT": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "Claude": ("https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    "DeepSeek": ("https://api.deepseek.com", "DEEPSEEK_API_KEY"),
+    "Grok": ("https://api.x.ai/v1", "XAI_API_KEY"),
 }
-FIRST = {"Google": r"gemini-[\d.]+-flash(-lite)?$", "Mistral": r"mistral-(medium|small|large)-latest$",
+PAID = ("ChatGPT", "Claude", "DeepSeek", "Grok")  # add one low-cost model at a time
+CHEAP = {"ChatGPT": ["gpt-6-luna", "gpt-5.6-luna"], "Claude": ["claude-haiku-5-5"],
+         "DeepSeek": ["deepseek-flash"]}
+
+
+def token_param(provider):
+    return "max_completion_tokens" if provider == "ChatGPT" else "max_tokens"
+
+
+FIRST = {"Grok": r"^grok-[\d.]+$", "Google": r"gemini-[\d.]+-flash(-lite)?$", "Mistral": r"mistral-(medium|small|large)-latest$",
          "NVIDIA": r"(gpt-oss|instruct|nemotron|deepseek|kimi|glm|minimax)"}
 NOT_CHAT = re.compile(r"embed|whisper|tts|speech|audio|guard|safety|image|video|vision|ocr|rerank|"
                       r"moderation|parse|reward|translate|detect|live|allam|-vl|content", re.I)
 finding = threading.Lock()
+
+
+def wanted_model(data):
+    name = str(data.get("model") or "").strip()
+    if name and not re.fullmatch(r"[\w./:@-]{1,120}", name):
+        raise ValueError("That model name has characters that model names don't use.")
+    return name
 
 
 def fetch(url, key, data=None, timeout=40):
@@ -463,39 +483,52 @@ def save_key(name, key):
     os.environ[name] = key
 
 
-def find_models(provider, key, agents):
-    """Test chat models from one provider and add up to 2 that follow instructions."""
+def find_models(provider, key, agents, wanted=""):
+    """Test chat models from one provider and add the ones that follow instructions: up to 2, or
+    1 if they cost money, or only the model the person named."""
     base, key_env = PROVIDERS[provider]
     begin = time.time()
     if not key:
         return {"error": f"Paste your {provider} key first."}
-    listing, status, error = fetch(base + "/models", key)
-    if status in (400, 401, 403):
-        return {"error": f"{provider} did not accept this key. Copy it again and check that nothing is missing."}
-    if not listing:
-        return {"error": f"Could not reach {provider}: {error.replace(key, '...')}"}
+    refused = {"error": f"{provider} did not accept this key. Copy it again and check that nothing is missing."}
     have = {a["model"].removeprefix("models/") for a in agents}
-    ids = [m["id"].removeprefix("models/") for m in listing.get("data") or []]
-    ids = [i for i in ids if i not in have and not NOT_CHAT.search(i)
-           and (provider != "OpenRouter" or i.endswith(":free"))]
-    if provider in FIRST:
-        ids = [i for i in ids if re.search(FIRST[provider], i)]
-    if provider == "Google":
-        ids.sort(reverse=True)  # newest first
+    if wanted in have:
+        return {"error": f"{wanted} is already in your list."}
+    if wanted or provider in CHEAP:
+        ids = [wanted] if wanted else [m for m in CHEAP[provider] if m not in have]
+        if not ids:
+            return {"error": f"The low-cost {provider} model is already in your list. To add another, type its name."}
+    else:
+        listing, status, error = fetch(base + "/models", key)
+        if status in (400, 401, 403):
+            return refused
+        if not listing:
+            return {"error": f"Could not reach {provider}: {error.replace(key, '...')}"}
+        ids = [m["id"].removeprefix("models/") for m in listing.get("data") or []]
+        ids = [i for i in ids if i not in have and not NOT_CHAT.search(i)
+               and (provider != "OpenRouter" or i.endswith(":free"))]
+        if provider in FIRST:
+            ids = [i for i in ids if re.search(FIRST[provider], i)]
+        if provider in ("Google", "Grok"):
+            ids.sort(reverse=True)  # newest first
     added, notes, makers = [], [], set()
     for model in ids:
         maker = model.split("/")[0] if "/" in model and provider != "Groq" else model
-        if len(added) == 2 or len(notes) == 8 or time.time() - begin > 200:
+        if len(added) == (1 if provider in PAID else 2) or len(notes) == 8 or time.time() - begin > 200:
             break
         if maker in makers:
             continue
         say(f"Testing {model} ...")
         reply, status, error = fetch(base + "/chat/completions", key, {
-            "model": model, "max_tokens": 3000, "messages": [{"role": "user", "content":
+            "model": model, token_param(provider): 3000, "messages": [{"role": "user", "content":
             'A pen costs 12 rupees and a book costs 40. What do 3 pens and 1 book cost? '
             'Reply only with JSON: {"total": <number>}'}]})
-        if status == 401:
-            return {"error": f"{provider} did not accept this key. Copy it again and check that nothing is missing."}
+        if status == 401 or status == 400 and re.search(r"api key", error, re.I):
+            return refused
+        if status in (400, 402, 403, 429) and re.search(r"insufficient|credit|billing|balance", error, re.I):
+            return {"error": f"Your {provider} account has no API credit. Add some in your {provider} "
+                    "developer account" + (". A ChatGPT Plus subscription doesn't include it."
+                                            if provider == "ChatGPT" else ".")}
         try:
             good = reply and float(swarm.parse_json(
                 reply["choices"][0]["message"]["content"])["total"]) == 76
@@ -503,7 +536,8 @@ def find_models(provider, key, agents):
             good = False
         if not good:
             why = ("busy or over its limit" if status in (429, 413) or status >= 500 else
-                   "wrong answer to a simple test" if reply else "not available with this key")
+                   "wrong answer to a simple test" if reply else "no model with that name for this key" if wanted else
+                   "not available with this key")
             notes.append(f"{model}: {why}")
             continue
         makers.add(maker)
@@ -511,7 +545,7 @@ def find_models(provider, key, agents):
         while name in [a["name"] for a in agents]:
             name += f" ({provider})"
         agents.append({"name": name, "base_url": base, "key_env": key_env, "model": model,
-                       "extra": True})
+                       "token_param": token_param(provider), "extra": True})
         added.append(name)
     return {"added": added, "notes": notes, "entries": agents[len(agents) - len(added):]}
 
@@ -768,13 +802,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send({"error": "That doesn't look like a key. Copy it again without spaces."}, 400)
                 swarm.load_env()
                 key_env, agents = PROVIDERS[data["provider"]][1], config()
-                result = find_models(data["provider"], key or os.environ.get(key_env, ""), agents)
+                result = find_models(data["provider"], key or os.environ.get(key_env, ""), agents,
+                                     wanted_model(data))
                 if key and "error" not in result:
                     save_key(key_env, key)
                 if result.get("added"):
                     save("agents.json", json.dumps(agents, indent=2))
                 return self.send(result, 400 if "error" in result else 200)
-            except (OSError, ValueError, KeyError) as e:
+            except ValueError as e:
+                return self.send({"error": str(e)}, 400)
+            except (OSError, KeyError) as e:
                 return self.send({"error": f"Can't update agents.json: {e!r}"}, 400)
             finally:
                 finding.release()
@@ -792,86 +829,81 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Swarm by Avani Singh</title>
 <style>
-:root{--ink:#12283a;--soft:#51687a;--bg:#dfeaf0;--paper:#fff;--rule:#b9ccd7;--pitch:#8fc3e8;--vote:#f3cf4e;--lead:#f0643c;--work:#3fa887;--check:#6b62d9}
+:root{--ink:#e9eeff;--soft:#97a5cd;--bg:#04060f;--paper:#0a1024;--rule:#1e2a50;--pitch:#5f8dff;--vote:#cddcff;--lead:#ffc878;--work:#58cbe4;--check:#b39bff}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next",Avenir,"Segoe UI",Ubuntu,sans-serif}
+html{color-scheme:dark}
+body{margin:0;background:radial-gradient(90% 760px at 50% 420px,#0c1a52 0,#070d2a 45%,var(--bg) 100%) no-repeat var(--bg);color:var(--ink);font:16px/1.5 "Avenir Next",Avenir,"Segoe UI",Ubuntu,sans-serif}
 .wrap{max-width:1180px;margin:0 auto;padding:22px 26px 90px}
-header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:20px}
-h1{font-size:25px;font-weight:800;margin:0;letter-spacing:-.3px;line-height:1}
-.mark{display:grid;gap:3px;width:30px}.mark i{height:6px;border-radius:3px;background:var(--work)}.mark i:nth-child(1){width:60%;background:var(--pitch)}.mark i:nth-child(2){background:var(--lead)}.mark i:nth-child(3){width:75%;margin-left:25%}
+header{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+h1{font-size:22px;font-weight:600;margin:0;line-height:1}
 header p{margin:0;color:var(--soft)}
 button,select,input,textarea{font:inherit;color:var(--ink)}
-button{font-weight:600;border:0;background:none;padding:9px 16px;border-radius:8px;cursor:pointer}
-button.main{background:var(--ink);color:#fff;padding:9px 26px}
-button.line{box-shadow:inset 0 0 0 1.5px var(--ink)}
-button.text{padding:9px 6px;text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px}
-button:hover:not(:disabled){background:var(--lead);color:#fff}button.text:hover:not(:disabled){background:none;color:var(--lead)}
+button{font-weight:600;border:0;background:none;padding:9px 16px;border-radius:9px;cursor:pointer}
+button.main{background:var(--ink);color:#071034;padding:9px 26px}
+button.line{box-shadow:inset 0 0 0 1px #4b5f9e}
+button.text{padding:9px 6px;font-weight:500;text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px;text-decoration-color:#5a6da8}
+button:hover:not(:disabled){background:#fff;color:#071034}button.text:hover:not(:disabled){background:none;color:#fff;text-decoration-color:currentColor}
 button:disabled{opacity:.4;cursor:default}
-:focus-visible{outline:3px solid var(--check);outline-offset:2px}
+:focus-visible{outline:2px solid var(--lead);outline-offset:3px}
 [hidden]{display:none!important}
-#form{background:var(--paper);border-radius:14px}
-#task{display:block;width:100%;min-height:92px;border:0;background:none;resize:vertical;padding:18px 20px 8px;font-size:19px;line-height:1.45;border-radius:14px}
-#task::placeholder{color:#6d8191}
-.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px 12px 20px}
-.bar .gap{flex:1}
-select,input[type=password]{background:#fff;border:1.5px solid var(--rule);border-radius:8px;padding:7px 10px;min-width:0}
-input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--ink)}
-#models{margin-top:12px;background:var(--paper);border-radius:14px;padding:18px 20px}
-#models h2{margin:0 0 6px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#form,#models{background:rgba(9,15,38,.78);box-shadow:inset 0 0 0 1px #24325f;border-radius:16px}
+#task{display:block;width:100%;min-height:74px;border:0;background:none;resize:vertical;padding:17px 20px 6px;font-size:19px;line-height:1.45;border-radius:16px}
+#task::placeholder,input::placeholder{color:#8190bb;opacity:1}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 12px 12px 20px}.bar .gap{flex:1}
+select,#add>input,#follow input{background:#0d1533;border:1px solid #33437a;border-radius:9px;padding:8px 11px;min-width:0}
+input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--pitch)}
+#models{margin-top:12px;padding:18px 20px;position:relative;z-index:2;background:#0a1024}#models h2{margin:0 0 6px}
 #agents{list-style:none;margin:0 0 18px;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:0 26px}
-#agents label{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--rule);cursor:pointer}
-#agents small{margin-left:auto;color:var(--soft)}
-#add{display:flex;gap:10px;flex-wrap:wrap}#add input{flex:1;min-width:200px}
+#agents label{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--rule);cursor:pointer}#agents small{margin-left:auto;color:var(--soft)}
+#add{display:flex;gap:10px;flex-wrap:wrap}#add>input{flex:2;min-width:200px}#add>#wanted{flex:1}
+#provider{flex-basis:100%;display:grid;gap:8px;margin-bottom:4px}#provider div{display:flex;flex-wrap:wrap;gap:8px;align-items:center}#provider b{font-weight:400;color:var(--soft);width:108px}
+#provider label{position:relative;cursor:pointer}#provider input{position:absolute;opacity:0;inset:0}#provider span{display:block;padding:6px 14px;border-radius:9px;border:1px solid #33437a;font-weight:500}#provider input:checked+span{background:var(--ink);border-color:var(--ink);color:#071034}#provider input:focus-visible+span{outline:2px solid var(--lead);outline-offset:3px}#provider .has::after{content:" (key saved)";font-weight:400}
 #models p{margin:10px 0 0;color:var(--soft);max-width:80ch}a{color:inherit}
-.msg{margin:12px 0 0;padding:12px 20px;background:var(--vote);border-radius:14px}
-h2{font-size:20px;line-height:1.2;margin:0;font-weight:700}
-#now{font-size:27px;line-height:1.22;font-weight:700;letter-spacing:-.3px;margin:34px 0 14px;max-width:32em;min-height:1.22em}
-.lanes{position:relative}
-.lane{display:grid;grid-template-columns:190px minmax(0,1fr);align-items:center;border-top:1px solid var(--rule);min-height:50px}
-.lane:last-child{border-bottom:1px solid var(--rule)}
-.who{text-align:left;padding:6px 10px 6px 0;font-weight:600;line-height:1.2;border-radius:0;overflow-wrap:anywhere}
-.who:hover:not(:disabled){background:none;color:var(--lead)}
+.msg{margin:12px 0 0;padding:12px 20px;background:#2b2413;color:#ffe2b4;box-shadow:inset 0 0 0 1px #6b5524;border-radius:14px;position:relative;z-index:2}
+h2{font-size:20px;line-height:1.2;margin:0;font-weight:600}
+#stage{position:relative;height:540px;margin:0 calc(50% - 50vw);overflow:hidden;transition:height .9s cubic-bezier(.3,0,.1,1)}
+#stage.small{height:400px}
+#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+#cap{position:absolute;left:0;right:0;bottom:26px;margin:0 auto;padding:0 24px;max-width:26em;text-align:center;font-size:29px;line-height:1.25;font-weight:400;letter-spacing:-.2px;text-wrap:balance}
+#cap span{display:inline-block;white-space:pre}
+#scene{position:absolute;right:max(26px,calc(50vw - 564px));top:16px;color:var(--soft)}
+@media(prefers-reduced-motion:no-preference){#cap span{opacity:0;filter:blur(9px);animation:word .7s ease-out forwards}@keyframes word{to{opacity:1;filter:none}}.b.open{animation:p 1.4s ease-in-out infinite alternate}@keyframes p{to{filter:brightness(1.2)}}}
+@media(prefers-reduced-motion:reduce){#stage{transition:none}}
+.lane{display:grid;grid-template-columns:190px minmax(0,1fr);align-items:center;border-top:1px solid var(--rule);min-height:44px}.lane:last-child{border-bottom:1px solid var(--rule)}
+.who{text-align:left;padding:5px 10px 5px 0;font-weight:500;line-height:1.2;border-radius:0;overflow-wrap:anywhere}.who:hover:not(:disabled){background:none;color:#fff;text-decoration:underline;text-underline-offset:4px}
 .who small{display:block;font-weight:400;color:var(--soft);font-size:13.5px;margin-top:2px}
-.lane.leader{background:linear-gradient(90deg,var(--lead) 5px,transparent 5px)}.lane.leader .who{padding-left:15px}
-.lane.dim{opacity:.55}.lane.picked .who{text-decoration:underline;text-underline-offset:4px}
-.track{position:relative;height:30px}
-.b{position:absolute;top:0;height:30px;min-width:7px;padding:0 7px;border-radius:5px;font-size:13px;line-height:30px;font-weight:600;text-align:left;white-space:nowrap;overflow:hidden;color:var(--ink);border-right:2px solid var(--bg)}
-.b.tiny{padding:0;color:transparent}
-.b:hover:not(:disabled){background:var(--ink);color:#fff}
-.pitch,.quick,.followups{background:var(--pitch)}.vote{background:var(--vote)}.plan,.review,.final{background:var(--lead);color:#12283a}.work{background:var(--work)}.critic,.recheck{background:var(--check);color:#fff}
-.busy{background:repeating-linear-gradient(135deg,#a9bfcb 0 5px,#c9d8e0 5px 10px)}
+.lane.leader .who{color:var(--lead)}.lane.dim{opacity:.5}.lane.picked .who{text-decoration:underline;text-underline-offset:4px}
+.track{position:relative;height:24px}
+.b{position:absolute;top:0;height:24px;min-width:5px;padding:0 7px;border-radius:4px;font-size:12.5px;line-height:24px;font-weight:600;text-align:left;white-space:nowrap;overflow:hidden;color:#071034;border-right:2px solid var(--bg)}
+.b.tiny{padding:0;color:transparent}.b:hover:not(:disabled){background:#fff;color:#071034}.b.tiny:hover{color:transparent}
+.pitch,.quick,.followups{background:var(--pitch)}.vote{background:var(--vote)}.plan,.review,.final{background:var(--lead)}.work{background:var(--work)}.critic,.recheck{background:var(--check)}
+.busy{background:repeating-linear-gradient(135deg,#1c2950 0 5px,#2a3a6b 5px 10px);color:var(--ink)}
 .legend{display:flex;gap:6px 18px;flex-wrap:wrap;margin:12px 0 0;color:var(--soft);font-size:14px}.legend i{display:inline-block;width:14px;height:14px;border-radius:4px;vertical-align:-2px;margin-right:6px}
-.cols{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:26px;margin-top:34px;align-items:start}
-.answer{background:var(--paper);border-radius:14px;padding:24px 28px 30px}
+#time{margin-top:30px}#time .head{margin-bottom:4px}
+.cols{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:30px;margin-top:22px;align-items:start}.cols:has(#answer[hidden]) #log{grid-column:1/-1}
+.answer{background:var(--paper);box-shadow:inset 0 0 0 1px #24325f;border-radius:16px;padding:24px 28px 30px}
 .head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;min-height:42px}
-#checking{margin:0 0 14px;padding:9px 14px;background:#e6e4fb;border-radius:8px}
-#next{margin-top:26px;border-top:1px solid var(--rule);padding-top:18px}#next h3{margin:0 0 10px;font-size:17px}
-#ideas{display:grid;gap:8px;justify-items:start}#ideas button{text-align:left;background:#e9f1f5;font-weight:500;line-height:1.35}#ideas button:hover:not(:disabled){background:var(--ink)}
-#follow{display:flex;gap:8px;margin-top:10px}#follow input{flex:1;min-width:0;background:#fff;border:1.5px solid var(--rule);border-radius:8px;padding:8px 12px}
-#thread{margin-top:34px;border-top:1px solid var(--rule)}#thread details{border-bottom:1px solid var(--rule);padding:10px 2px}#thread summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}#thread .md{padding:10px 0 4px 16px}
-.cols:has(#answer[hidden]) #log{grid-column:1/-1}
-#feed{max-height:640px;overflow:auto;border-top:1px solid var(--rule)}
-#feed>*{margin:0;border-bottom:1px solid var(--rule);padding:9px 2px}
-#feed summary{cursor:pointer}#feed .md{padding:6px 0 4px 16px;font-size:15px}
-#feed .won{font-weight:700}
-.md{overflow-wrap:anywhere}.md>:first-child{margin-top:0}
-.md p,.md ul,.md ol,.md blockquote{margin:0 0 12px;max-width:72ch}.md ul,.md ol{padding-left:22px}
+#checking{margin:0 0 14px;padding:10px 14px;background:#1c1840;color:#ddd4ff;border-radius:9px}
+#next{margin-top:26px;border-top:1px solid var(--rule);padding-top:18px}#next h3{margin:0 0 10px;font-size:17px;font-weight:600}
+#ideas{display:grid;gap:8px;justify-items:start}#ideas button{text-align:left;background:#141e45;font-weight:500;line-height:1.35}#ideas button:hover:not(:disabled){background:#fff}
+#follow{display:flex;gap:8px;margin-top:10px}#follow input{flex:1}
+#thread{margin-top:22px;border-top:1px solid var(--rule)}#thread details{border-bottom:1px solid var(--rule);padding:10px 2px}#thread summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}#thread .md{padding:10px 0 4px 16px}
+#feed{max-height:640px;overflow:auto;border-top:1px solid var(--rule)}#feed>*{margin:0;border-bottom:1px solid var(--rule);padding:9px 2px}#feed summary{cursor:pointer}#feed .md{padding:6px 0 4px 16px;font-size:15px}#feed .won{color:var(--lead)}
+.md{overflow-wrap:anywhere}.md>:first-child{margin-top:0}.md p,.md ul,.md ol,.md blockquote{margin:0 0 12px;max-width:72ch}.md ul,.md ol{padding-left:22px}
 .md h3{font-size:21px;line-height:1.25;margin:24px 0 8px}.md h4{font-size:17px;margin:18px 0 6px}
-.md pre{background:var(--bg);border-radius:8px;padding:12px 14px;overflow:auto;font-size:14px}.md code{background:var(--bg);padding:1px 4px;border-radius:4px;font-size:.9em}.md pre code{padding:0}
-.md blockquote{padding-left:14px;border-left:4px solid var(--check)}.md hr{border:0;border-top:1px solid var(--rule);margin:20px 0}
-.scroll{overflow-x:auto;margin:0 0 16px}table{border-collapse:collapse;font-size:15px;min-width:100%}
-th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1px solid var(--rule);overflow-wrap:normal}th{border-bottom:2px solid var(--ink)}
-.past{margin-top:44px}.past ul{list-style:none;padding:0;margin:10px 0 0;border-top:1px solid var(--rule)}
-.past li{display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--rule);padding:5px 0}
-.past li div{flex:1;min-width:0}.past li div>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.past strong{font-weight:600}.past small{color:var(--soft);font-size:14px}
+.md pre{background:#050918;border-radius:9px;padding:12px 14px;overflow:auto;font-size:14px}.md code{background:#050918;padding:1px 4px;border-radius:4px;font-size:.9em}.md pre code{padding:0}
+.md blockquote{padding-left:14px;border-left:3px solid var(--check)}.md hr{border:0;border-top:1px solid var(--rule);margin:20px 0}
+.scroll{overflow-x:auto;margin:0 0 16px}table{border-collapse:collapse;font-size:15px;min-width:100%}th,td{text-align:left;vertical-align:top;padding:8px 14px 8px 0;border-bottom:1px solid var(--rule);overflow-wrap:normal}th{border-bottom:1px solid #6275b3}
+.past{margin-top:44px}.past ul{list-style:none;padding:0;margin:10px 0 0;border-top:1px solid var(--rule)}.past li{display:flex;gap:8px;align-items:center;border-bottom:1px solid var(--rule);padding:5px 0}
+.past li div{flex:1;min-width:0}.past li div>*{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.past strong{font-weight:500}.past small{color:var(--soft);font-size:14px}
 @media(max-width:860px){.cols{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:560px){.wrap{padding:16px 14px 60px}.lane{grid-template-columns:118px minmax(0,1fr)}.who{font-size:14.5px}#now{font-size:21px}.answer{padding:18px 16px}.bar{padding-left:12px}.past li{flex-wrap:wrap}.past li div{flex-basis:100%}}
-@media(prefers-reduced-motion:no-preference){.b.open{animation:p 1.4s ease-in-out infinite alternate}@keyframes p{to{filter:brightness(1.13)}}}
+@media(max-width:560px){.wrap{padding:16px 14px 60px}.lane{grid-template-columns:118px minmax(0,1fr)}.who{font-size:14.5px}#cap{font-size:21px;bottom:16px}.answer{padding:18px 16px}.bar{padding-left:12px}.past li{flex-wrap:wrap}.past li div{flex-basis:100%}#provider b{width:100%}#stage{height:500px}}
 </style>
 __COUNTER__</head>
 <body>
 <div class="wrap">
-<header><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><h1>Swarm</h1><p>AI models that elect a leader and work as a team. Built by Avani Singh.</p></header>
+<header><h1>Swarm</h1><p>AI models that elect a leader and work as a team. Built by Avani Singh.</p></header>
 <form id="form">
 <textarea id="task" maxlength="8000" aria-label="Task" placeholder="What should the team work on?"></textarea>
 <div class="bar">
@@ -882,18 +914,20 @@ __COUNTER__</head>
 <button class="main" id="go">Run</button></div>
 </form>
 <section id="models" hidden><h2>Models</h2><ul id="agents"></ul>
-<form id="add"><select id="provider" aria-label="Provider"></select><input type="password" id="key" autocomplete="off" aria-label="API key"><button class="line" id="find">Find models</button></form>
+<form id="add"><div id="provider" role="radiogroup" aria-label="Provider"></div><input type="password" id="key" autocomplete="off" aria-label="API key"><input type="text" id="wanted" maxlength="120" autocomplete="off" spellcheck="false" aria-label="Model name, optional" placeholder="Model name (optional)"><button class="line" id="find">Find models</button></form>
 <p id="hint"></p><p id="found" role="status"></p></section>
 <p class="msg" id="msg" role="alert" hidden></p>
-<p id="now" aria-live="polite"></p>
-<section class="lanes" id="lanes" aria-label="What each model is doing"></section>
-<p class="legend" id="legend"></p>
+<p id="now" class="sr" aria-live="polite"></p>
+<section id="stage"><canvas id="light" role="img" aria-label="Each model shown as a light. During the vote, beams carry points between them."></canvas><p id="cap" aria-hidden="true"></p><button type="button" class="text" id="scene" hidden></button></section>
 <section id="thread" aria-label="Earlier in this conversation" hidden></section>
 <div class="cols">
 <section class="answer" id="answer" hidden><div class="head"><h2>Answer</h2><button class="line" id="copy">Copy</button></div><p id="checking" hidden></p><div class="md" id="final"></div>
 <div id="next"><h3 id="nexttitle">Ask a follow-up</h3><div id="ideas"></div><form id="follow"><input id="ask" type="text" maxlength="2000" aria-labelledby="nexttitle" placeholder="Type your own question"><button class="line" id="askgo">Ask</button></form></div></section>
 <section id="log" hidden><div class="head"><h2 id="feedtitle">What happened</h2><button class="text" id="all" hidden>Show everyone</button></div><div id="feed" tabindex="0" aria-label="Events"></div></section>
 </div>
+<section id="time" hidden><div class="head"><h2>Timeline</h2></div>
+<section class="lanes" id="lanes" aria-label="What each model is doing"></section>
+<p class="legend" id="legend"></p></section>
 <section class="past"><h2>Past runs</h2><ul id="runs"></ul></section>
 </div>
 <script>
@@ -942,19 +976,19 @@ function md(text){
 $("legend").innerHTML=[["pitch","Pitch"],["vote","Vote"],["plan","Leading"],["work","Work"],["critic","Checking"],["busy","Waiting for a busy model"]].map(([c,t])=>`<span><i class="${c}"></i>${t}</span>`).join("");
 
 function reset(names=[]){
-  S={names:[],lanes:{},leader:"",only:"",t:0,done:false,running:false,final:"",events:[],calls:0,thread:[],question:"",demo:false};names.forEach(lane);
+  S={names:[],lanes:{},leader:"",only:"",t:0,done:false,running:false,final:"",events:[],calls:0,thread:[],question:"",demo:false};names.forEach(lane);Stage.reset(names);
   $("feed").replaceChildren();$("log").hidden=$("answer").hidden=$("msg").hidden=$("all").hidden=$("checking").hidden=true;$("ideas").replaceChildren();$("ask").value="";past();$("feedtitle").textContent="What happened";draw();
 }
 function past(){$("thread").hidden=!S.thread.length;$("thread").innerHTML=S.thread.map(x=>`<details><summary>${esc(x.q)}</summary><div class="md">${md(x.a)}</div></details>`).join("")}
 function begin(e){S.thread=e.thread||[];S.question=e.task||"";S.demo=!!e.demo;past()}
-function lane(n){if(!S.lanes[n]){S.names.push(n);S.lanes[n]={blocks:[],what:"",pts:null,away:false}}return S.lanes[n]}
+function lane(n){if(!S.lanes[n]){S.names.push(n);S.lanes[n]={blocks:[],what:"",pts:null,away:false};Stage.add(n)}return S.lanes[n]}
 const close=(l,t)=>{const b=l.blocks.at(-1);if(b&&b.e==null)b.e=t};
 const openB=l=>{const b=l.blocks.at(-1);return b&&b.e==null?b:null};
 const stage=s=>s=="final revision"?"final":s;
 const list=a=>a.length<3?a.join(" and "):a.slice(0,2).join(", ")+" and "+(a.length-2)+" more";
 function sentence(){
   if(!S.names.length)return HOSTED?"Add your own API key under Models, or try the free demo.":"";
-  if(!S.running)return S.note||(S.done?"":S.names.length+" models ready.");
+  if(!S.running)return S.note||(S.done?(S.leader?S.leader+" led this run.":""):S.names.length+" models ready.");
   const by={};S.names.forEach(n=>{const b=openB(S.lanes[n]);if(b&&b.k!="busy")(by[b.k]??=[]).push(n)});
   const k=["recheck","followups","final","plan","review","critic","work","vote","pitch","quick"].find(k=>by[k]);
   const slow=S.names.filter(n=>openB(S.lanes[n])?.k=="busy");
@@ -975,6 +1009,7 @@ function draw(){
       d.textContent=LABEL[b.k]||b.k;d.title=`${n}: ${LABEL[b.k]||b.k}, ${Math.max(1,Math.round((b.e??S.t)-b.s))} s`});
   });
   [...box.children].forEach(e=>S.lanes[e.dataset.n]||e.remove());
+  $("time").hidden=!S.names.some(n=>S.lanes[n].blocks.length);$("stage").classList.toggle("small",S.done&&!S.running&&S.names.length<8);
   const t=sentence();if($("now").textContent!=t)$("now").textContent=t;
 }
 function filter(n){
@@ -990,22 +1025,24 @@ function add(who,title,body,cls){
 function log({who,stage:st,text}){
   if(st=="level")return add("","The models "+esc(text));
   const l=lane(who),w="<strong>"+esc(who)+"</strong>",[kind,part]=st.split(" ");let it,k=kind;
-  if(kind=="pitch")it=add(who,w+" made its pitch",text);
-  else if(kind=="quick"){it=add(who,w+" "+esc(text));S.quick=who}
-  else if(kind=="vote"){const to=S.names.filter(n=>text.startsWith(n+" - "))[0]||text.split(" - ")[0];l.what="liked "+to+" best";it=add(who,w+" liked <strong>"+esc(to)+"</strong> best",text.slice(to.length+3)||"No reason given.")}
+  if(kind=="pitch"){Stage.pitch(who);it=add(who,w+" made its pitch",text)}
+  else if(kind=="quick"){it=add(who,w+" "+esc(text));S.quick=who;Stage.flare(who)}
+  else if(kind=="vote"){const to=S.names.filter(n=>text.startsWith(n+" - "))[0]||text.split(" - ")[0];l.what="liked "+to+" best";
+    const pts={};for(const m of text.matchAll(/^\| (.+?) \|.*\| ([\d.]+) \|$/gm))if(S.lanes[m[1]])pts[m[1]]=+m[2];Stage.vote(who,Object.keys(pts).length?pts:{[to]:10});it=add(who,w+" liked <strong>"+esc(to)+"</strong> best",text.slice(to.length+3)||"No reason given.")}
   else if(kind=="leader"){S.leader=who;S.names.forEach(n=>S.lanes[n].what="");let p=null;try{p=JSON.parse(text.split("points: ")[1])}catch{}
-    if(p)for(const n in p)if(S.lanes[n])S.lanes[n].pts=p[n];return add(who,w+" was elected leader"+(p?` with ${p[who]} points`:""),"","won")}
+    if(p)for(const n in p)if(S.lanes[n])S.lanes[n].pts=p[n];Stage.elect(who,p);return add(who,w+" was elected leader"+(p?` with ${p[who]} points`:""),"","won")}
   else if(kind=="plan"){S.leader=who;let a=[];try{a=JSON.parse(text)}catch{}
+    Stage.lead(who);[...new Set(a.map(j=>j.worker))].forEach(n=>Stage.send(who,n));
     a.forEach(j=>{if(S.lanes[j.worker])S.lanes[j.worker].what="has part "+a.filter(x=>x.worker==j.worker).map(x=>x.id).join(", ")});
     it=add(who,w+` split the task into ${a.length} parts`,a.map(j=>`- **Part ${j.id}, ${j.worker}:** ${j.task}`).join("\n")||text)}
-  else if(kind=="work"){l.what="finished part "+part;it=add(who,w+" finished part "+esc(part),text)}
+  else if(kind=="work"){l.what="finished part "+part;Stage.send(who,S.leader,"work");it=add(who,w+" finished part "+esc(part),text)}
   else if(kind=="review"){let r=null;try{r=JSON.parse(text)}catch{}
     it=r?add(who,w+" sent back part "+esc(Object.keys(r).join(", ")),Object.entries(r).map(([k,v])=>`**Part ${k}:** ${v}`).join("\n\n")):add(who,w+(text=="all approved"?" approved all the work":" could not finish the review, so the checkers will do it"))}
   else if(kind=="late"){l.away=false;l.what="joined as a checker";return add(who,w+" "+esc(text))}
-  else if(kind=="draft"){k="final";it=add(who,w+" has a draft ready",text)}
-  else if(kind=="critic"){l.what="checked the draft";it=add(who,w+" checked the draft",text)}
-  else if(kind=="recheck"){l.what="did a second check";it=add(who,w+(/^\W*OK\b/i.test(text)&&text.length<40?" did a second check and found nothing serious":" did a second check and found problems"),text)}
-  else if(kind=="revised"){k="final";it=add(who,w+" corrected the answer after the second check")}
+  else if(kind=="draft"){k="final";Stage.flare(who);it=add(who,w+" has a draft ready",text)}
+  else if(kind=="critic"){l.what="checked the draft";Stage.send(who,S.leader,"check");it=add(who,w+" checked the draft",text)}
+  else if(kind=="recheck"){l.what="did a second check";Stage.send(who,S.leader,"check");it=add(who,w+(/^\W*OK\b/i.test(text)&&text.length<40?" did a second check and found nothing serious":" did a second check and found problems"),text)}
+  else if(kind=="revised"){k="final";Stage.flare(who);it=add(who,w+" corrected the answer after the second check")}
   const b=l.blocks.findLast(b=>b.k==k&&!b.item);if(b)b.item=it;
 }
 function show(t){S.final=t;$("final").innerHTML=md(t);$("answer").hidden=false;$("copy").textContent="Copy"}
@@ -1033,6 +1070,107 @@ async function api(path,body){
 function fail(e){$("msg").textContent=e instanceof TypeError?(HOSTED?"Can't reach the site. Check your connection and try again.":"The swarm isn't running. Start it again in Terminal, then reload this page."):e.message;$("msg").hidden=false}
 function busyUI(on){$("go").disabled=$("demo").disabled=$("find").disabled=$("askgo").disabled=on;$("ideas").inert=on;$("stop").hidden=!on;if(!on)$("stop").disabled=false}
 setInterval(()=>{if(S.running){S.t+=.25;draw()}},250);
+
+/* The stage: every model is a light. Votes travel between them, and the lowest scores go dark
+   until one is left. It plays its own queue, so a fast vote can still be watched. */
+const Stage=(()=>{
+  const cv=$("light"),g=cv.getContext("2d"),still=matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const ICE=[150,185,255],GOLD=[255,200,120],TEAL=[88,203,228],VIOLET=[179,155,255];
+  let W=0,H=0,nodes=new Map(),beams=[],waves=[],q=[],until=0,leader="",votes=[],result=null,mute=false,dim=0,toDim=0,text="",last=0,named=true;
+  const dust=Array.from({length:46},()=>[Math.random(),Math.random(),.3+Math.random()*.9,Math.random()*6]);
+  const mix=(a,b,t)=>a+(b-a)*t,ease=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2,rgba=(c,a)=>`rgba(${c[0]|0},${c[1]|0},${c[2]|0},${Math.max(0,a)})`;
+  const sprites={};
+  function halo(c){const k=c.join();if(!sprites[k]){const s=document.createElement("canvas");s.width=s.height=256;const x=s.getContext("2d"),r=x.createRadialGradient(128,128,0,128,128,128);r.addColorStop(0,rgba(c,.95));r.addColorStop(.12,rgba(c,.5));r.addColorStop(.35,rgba(c,.14));r.addColorStop(1,rgba(c,0));x.fillStyle=r;x.fillRect(0,0,256,256);sprites[k]=s}return sprites[k]}
+  function size(){const b=cv.parentElement.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);W=b.width;H=b.height;if(cv.width!=Math.round(W*d)||cv.height!=Math.round(H*d)){cv.width=Math.round(W*d);cv.height=Math.round(H*d)}g.setTransform(d,0,0,d,0,0);place()}
+  const centre=()=>[W/2,(H-84)*.5+4];
+  function place(snap){
+    const ring=[...nodes.keys()].filter(n=>n!=leader),[cx,cy]=centre(),rx=Math.min(W*.36,430),ry=Math.max(60,(H-84)/2-54);
+    const half=Math.ceil(ring.length/2);
+    ring.forEach((n,i)=>{let a=-Math.PI/2+(ring.length%2?0:Math.PI/ring.length)+i*2*Math.PI/ring.length;const o=nodes.get(n);
+      if(leader){const left=i>=half,k=left?ring.length-half:half,j=left?i-half:i,v=k>1?-1+2*j/(k-1):0;a=v*(k>3?1.12:.8);if(left)a=Math.PI-a}  // keep the middle clear for the leader
+      o.tx=cx+rx*Math.cos(a);o.ty=cy+ry*Math.sin(a)});
+    if(leader&&nodes.has(leader)){const o=nodes.get(leader);o.tx=cx;o.ty=cy-6}
+    nodes.forEach(o=>{if(snap||still||o.x==null){o.x=o.tx;o.y=o.ty}});
+  }
+  function caption(t){if(t==text)return;text=t;$("cap").innerHTML=t.split(" ").map((w,i)=>`<span style="--i:${i}">${esc(w)} </span>`).join("");[...$("cap").children].forEach((s,i)=>s.style.animationDelay=i*55+"ms")}
+  const node=n=>{if(!nodes.has(n)){nodes.set(n,{x:null,y:null,glow:0,tg:.2,a:0,ta:.75,ring:0,tr:0,pts:null,shown:0,col:ICE,seed:Math.random()*9});place()}return nodes.get(n)};
+  const push=(dur,run)=>{if(mute)return;if(still){run();return paint()}q.push({dur,run})};
+  const beam=(from,to,col,power=1,hit)=>{if(still||!nodes.has(from)||!nodes.has(to)){hit?.();return}beams.push({from,to,col,power,hit,t:0,dur:.85})};
+  const wave=(n,col)=>{const o=nodes.get(n);if(o&&!still)waves.push({o,col,t:0})};
+  const gauge=(o,p)=>{o.pts=(o.pts||0)+p;o.tr=Math.min(1,o.pts/16)};
+  function ballot(v){
+    push(Math.max(750,Math.min(1350,9000/Math.max(3,nodes.size))),()=>{
+      toDim=1;nodes.forEach(o=>{o.tg=.22});const me=nodes.get(v.who);if(me){me.tg=1;wave(v.who,ICE)}
+      caption(`${v.who} votes.`);const top=Math.max(...Object.values(v.points));
+      Object.entries(v.points).forEach(([n,p])=>beam(v.who,n,ICE,.35+.9*p/top,()=>{const o=nodes.get(n);if(o){gauge(o,p);o.glow=Math.min(1.3,o.glow+.25+.5*p/top)}}))});
+  }
+  function verdict(who,totals){
+    const rank=totals?Object.keys(totals).filter(n=>nodes.has(n)).sort((a,b)=>totals[a]-totals[b]):[],lose=rank.filter(n=>n!=who);
+    push(1150,()=>{toDim=1;caption("The votes are in.");nodes.forEach((o,n)=>{o.tg=totals&&!(n in totals)?.08:.5;if(totals&&n in totals){o.pts=totals[n];o.tr=Math.min(1,o.pts/16)}})});
+    lose.forEach(n=>push(Math.max(260,Math.min(620,2400/lose.length)),()=>{const o=nodes.get(n);o.tg=.03;o.ta=.3}));
+    push(1000,()=>{const o=node(who);o.col=GOLD;o.tg=1.5;o.glow=1.5;o.ta=1;wave(who,GOLD);caption(who)});
+    push(2300,()=>{leader=who;place();wave(who,GOLD);caption(totals?`${who} leads with ${totals[who]} points.`:`${who} leads the team.`)});
+    push(0,()=>{toDim=0;nodes.forEach((o,n)=>{o.ta=.8;o.tg=n==who?.8:.25})});
+  }
+  function step(dt){
+    const k=1-Math.exp(-dt*5),slow=1-Math.exp(-dt*2.6);dim=mix(dim,toDim,k);
+    nodes.forEach(o=>{o.x=mix(o.x,o.tx,slow);o.y=mix(o.y,o.ty,slow);o.glow=mix(o.glow,o.tg,k);o.a=mix(o.a,o.ta,k);o.ring=mix(o.ring,o.tr,k);if(o.pts!=null)o.shown=mix(o.shown,o.pts,k)});
+    beams.forEach(b=>{b.t+=dt/b.dur;if(b.t>=.86&&!b.done){b.done=true;b.hit?.()}});beams=beams.filter(b=>b.t<1.3);
+    waves.forEach(w=>w.t+=dt/1.3);waves=waves.filter(w=>w.t<1);
+  }
+  const spot=(b,p)=>{const A=nodes.get(b.from),B=nodes.get(b.to);if(!A||!B)return[0,0];const[cx,cy]=centre(),mx=mix((A.x+B.x)/2,cx,.55),my=mix((A.y+B.y)/2,cy,.55),u=1-p;return[u*u*A.x+2*u*p*mx+p*p*B.x,u*u*A.y+2*u*p*my+p*p*B.y]};
+  function paint(now=0){
+    if(!W)return;g.clearRect(0,0,W,H);const small=W<600,s=now/1000,[cx,cy]=centre();
+    g.globalCompositeOperation="lighter";
+    if(!still)dust.forEach(([x,y,r,p])=>{g.fillStyle=rgba(ICE,.10+.10*Math.sin(s*.6+p));g.beginPath();g.arc(((x+s*.0025*r)%1)*W,y*H,r,0,7);g.fill()});
+    [1,.66].forEach((f,i)=>{g.strokeStyle=rgba(ICE,(.13-.04*i)*(1-dim*.5));g.lineWidth=1;g.setLineDash(i?[2,9]:[]);g.lineDashOffset=-s*6;g.beginPath();g.ellipse(cx,cy,Math.min(W*.36,430)*f,Math.max(60,(H-84)/2-54)*f,0,0,7);g.stroke()});g.setLineDash([]);
+    beams.forEach(b=>{const head=ease(Math.min(1,b.t)),fade=b.t>1?1-(b.t-1)/.3:1,N=26,len=.42;
+      for(let i=0;i<N;i++){const p0=head-len*(i+1)/N,p1=head-len*i/N;if(p1<=0)break;const[a,c]=spot(b,Math.max(0,p0)),[d,e]=spot(b,p1),f=1-i/N;g.strokeStyle=rgba(b.col,f*f*.8*b.power*fade);g.lineWidth=(.8+4*f)*b.power;g.lineCap="round";g.beginPath();g.moveTo(a,c);g.lineTo(d,e);g.stroke()}
+      const[x,y]=spot(b,head),r=44*b.power*fade;g.globalAlpha=fade;g.drawImage(halo(b.col),x-r,y-r,2*r,2*r);g.globalAlpha=1});
+    waves.forEach(w=>{const t=1-Math.pow(1-w.t,3),r=16+t*(small?120:190);g.strokeStyle=rgba(w.col,.55*(1-w.t));g.lineWidth=1.4*(1-w.t)+.3;g.beginPath();g.arc(w.o.x,w.o.y,r,0,7);g.stroke()});
+    nodes.forEach((o,n)=>{
+      const lead=n==leader,R=(small?9:15)*(lead?1.7:1),breathe=still?0:Math.sin(s*1.7+o.seed)*.05,gl=Math.max(0,o.glow+breathe),a=o.a,y=o.y+(still?0:Math.sin(s*.8+o.seed)*2.2),x=o.x,h=R*(5+gl*7);
+      g.globalAlpha=Math.min(1,a*(.3+.7*Math.min(1,gl)));g.drawImage(halo(o.col),x-h,y-h,2*h,2*h);g.globalAlpha=1;
+      const c=g.createRadialGradient(x,y,0,x,y,R);c.addColorStop(0,`rgba(255,255,255,${a*(.35+.65*Math.min(1,gl))})`);c.addColorStop(.55,rgba(o.col,a*(.3+.5*Math.min(1,gl))));c.addColorStop(1,rgba(o.col,0));g.fillStyle=c;g.beginPath();g.arc(x,y,R,0,7);g.fill();
+      g.lineWidth=1;g.strokeStyle=rgba(o.col,a*.3);g.beginPath();g.arc(x,y,R+10,0,7);g.stroke();
+      if(o.ring>.01){g.lineWidth=2.4;g.lineCap="round";g.strokeStyle=rgba(o.col,a*.95);g.beginPath();g.arc(x,y,R+10,-Math.PI/2,-Math.PI/2+o.ring*Math.PI*2);g.stroke()}
+    });
+    g.globalCompositeOperation="source-over";g.textAlign="center";g.textBaseline="top";
+    if(named)nodes.forEach((o,n)=>{const lead=n==leader,R=(small?9:15)*(lead?1.7:1),y=o.y+R+18,max=small?86:170,f=small?12:lead?16:14;g.font=`500 ${f}px "Avenir Next",Avenir,"Segoe UI",Ubuntu,sans-serif`;
+      let t=n;while(g.measureText(t).width>max&&t.length>4)t=t.slice(0,-2);if(t!=n)t+="…";g.fillStyle=lead?rgba(GOLD,o.a+.2):`rgba(233,238,255,${Math.min(1,o.a+.1)})`;g.fillText(t,o.x,y);
+      if(o.pts!=null){g.font=`400 ${f-1}px "Avenir Next",Avenir,"Segoe UI",Ubuntu,sans-serif`;g.fillStyle=`rgba(170,186,228,${Math.min(1,o.a+.1)})`;g.fillText(o.shown.toFixed(1),o.x,y+f+4)}});
+  }
+  const busy=()=>q.length>0||performance.now()<until;
+  function frame(now){
+    const dt=Math.min(.05,(now-last)/1000||0);last=now;
+    while(q.length&&now>=until){const it=q.shift();it.run();until=now+it.dur}
+    step(dt);const r=cv.getBoundingClientRect();if(r.bottom>0&&r.top<innerHeight)paint(now);
+    const b=busy()&&toDim>0;$("scene").hidden=still||!(b||(result&&!S.running&&!busy()));const t=b?"Skip the vote":"Watch the vote again";if($("scene").textContent!=t)$("scene").textContent=t;
+    if(!busy())sync();requestAnimationFrame(frame);
+  }
+  /* what each light does between scenes, taken from the live state */
+  function sync(){
+    toDim=0;caption(sentence());
+    S.names.forEach(n=>{const o=nodes.get(n);if(!o)return;const b=openB(S.lanes[n]);o.tg=b?(b.k=="busy"?.12+.1*Math.abs(Math.sin(performance.now()/500)):.95):n==leader?.6:S.done?.4:.24;o.ta=S.lanes[n].away?.35:n==leader?1:.85;if(n!=leader)o.col=b&&b.k=="work"?TEAL:b&&["critic","recheck"].includes(b.k)?VIOLET:ICE});
+  }
+  function watch(){
+    if(!result)return;const r=result,v=votes;q=[];until=0;beams=[];leader="";nodes.forEach((o,n)=>{o.pts=null;o.shown=o.tr=0;o.col=ICE;o.tg=.25;o.ta=n in(r.totals||{})?.85:.3});place();
+    push(1300,()=>{toDim=1;caption("Names are hidden. Each model scores the others.")});v.forEach(ballot);verdict(r.who,r.totals);
+  }
+  function skip(){q=[];until=0;beams=[];if(result){leader=result.who;const o=node(leader);o.col=GOLD;if(result.totals)Object.entries(result.totals).forEach(([n,p])=>{const x=nodes.get(n);if(x){x.pts=x.shown=p;x.tr=Math.min(1,p/16)}})}place();toDim=0}
+  $("scene").onclick=()=>busy()?skip():watch();
+  return{size,caption,busy,skip,quiet:f=>{mute=true;f();mute=false;skip()},
+    reset(names){const keep=nodes;nodes=new Map();beams=[];waves=[];q=[];until=0;leader="";votes=[];result=null;toDim=0;named=names.length>0;
+      (names.length?names:["1","2","3","4","5"]).forEach(n=>{const o=node(n);if(keep.has(n)){const k=keep.get(n);o.x=k.x;o.y=k.y;o.a=k.a}});place()},
+    add(n){node(n)},
+    pitch(n){if(mute)return;push(180,()=>{const o=nodes.get(n);if(o){o.glow=1.2;wave(n,ICE)}})},
+    vote(who,points){node(who);if(!votes.length)push(1300,()=>{toDim=1;caption("Names are hidden. Each model scores the others.")});const v={who,points};votes.push(v);ballot(v)},
+    elect(who,totals){node(who);result={who,totals};verdict(who,totals)},
+    lead(who){node(who);if(result&&result.who!=who)result={who,totals:result.totals};push(0,()=>{if(leader&&leader!=who)nodes.get(leader).col=ICE;leader=who;nodes.get(who).col=GOLD;place()})},
+    send(from,to,kind){push(140,()=>beam(from,to,{work:TEAL,check:VIOLET}[kind]||GOLD,.9,()=>{const o=nodes.get(to);if(o)o.glow=Math.min(1.4,o.glow+.35)}))},
+    flare(n){push(200,()=>{const o=node(n);o.glow=1.5;wave(n,n==leader?GOLD:ICE)})},
+    start(){size();place(true);new ResizeObserver(()=>{size();if(still)paint()}).observe(cv.parentElement);if(still){setInterval(()=>{sync();skip();step(1);paint();$("scene").hidden=true},400)}else requestAnimationFrame(frame)}};
+})();
 
 /* saved in this browser, for the hosted site */
 const box={get(k,d){try{return JSON.parse(localStorage.getItem("swarm-"+k))??d}catch{return d}},set(k,v){try{localStorage.setItem("swarm-"+k,JSON.stringify(v));return true}catch{return false}}};
@@ -1086,9 +1224,9 @@ async function openRun(id,replay){
   const ev=timed(d.events).filter(e=>!["done","error","answer","start"].includes(e.type)),total=ev.at(-1)?.t||1;
   const st=d.events.find(e=>e.type=="start")||{task:d.task??d.title??"",demo:d.demo},names=d.events.find(e=>e.type=="agents")?.names||d.names||[];
   reset(names);$("task").value=st.task;begin(st);
-  if(!replay){ev.forEach(apply);end(d.final,"");return $("answer").scrollIntoView({behavior:"smooth",block:"start"})}
-  $("now").scrollIntoView({behavior:"smooth",block:"start"});$("msg").textContent="Replaying a past run. No calls are being used.";$("msg").hidden=false;
-  const speed=Math.max(1,total/22),t0=performance.now();let i=0;S.running=true;const keep=()=>{S.running=true};
+  if(!replay){Stage.quiet(()=>{ev.forEach(apply);end(d.final,"")});return $("answer").scrollIntoView({behavior:"smooth",block:"start"})}
+  $("stage").scrollIntoView({behavior:"smooth",block:"center"});$("msg").textContent="Replaying a past run. No calls are being used.";$("msg").hidden=false;
+  const speed=Math.max(1,total/34),t0=performance.now();let i=0;S.running=true;const keep=()=>{S.running=true};
   while(i<ev.length){if(me!=playing)return;const t=(performance.now()-t0)/1000*speed;while(i<ev.length&&(ev[i].t||0)<=t){const m=$("msg").textContent;apply(ev[i++]);keep();$("msg").textContent=m;$("msg").hidden=false}S.t=Math.max(S.t,Math.min(t,total));draw();await new Promise(r=>setTimeout(r,120))}
   $("msg").hidden=true;end(d.final,"Replay finished.");
 }
@@ -1097,8 +1235,9 @@ async function runs(){
   const when=id=>{const m=id.match(/^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)/);return(m?new Date(m[1],m[2]-1,m[3],m[4],m[5]):new Date(id)).toLocaleString([],{dateStyle:"medium",timeStyle:"short"})};
   $("runs").innerHTML=a.map(r=>`<li><div><strong>${esc(r.title||"Untitled")}</strong><small>${when(r.id)}${r.demo?", demo":""}</small></div><button data-id="${esc(r.id)}" class="text">Open</button><button data-id="${esc(r.id)}" class="text" data-play="1">Replay</button></li>`).join("")||"<li>Your finished runs will appear here.</li>";
 }
-const LINKS={Google:"https://aistudio.google.com/apikey",Groq:"https://console.groq.com/keys",Mistral:"https://console.mistral.ai/api-keys",OpenRouter:"https://openrouter.ai/settings/keys",NVIDIA:"https://build.nvidia.com/settings/api-keys"};
-const NOTE={Mistral:"Free plan, no card needed when last checked.",OpenRouter:"One key opens many free models, but only 50 free requests a day in total.",NVIDIA:"Free to try. Has open models from many companies."};
+const LINKS={Google:"https://aistudio.google.com/apikey",Groq:"https://console.groq.com/keys",Mistral:"https://console.mistral.ai/api-keys",OpenRouter:"https://openrouter.ai/settings/keys",NVIDIA:"https://build.nvidia.com/settings/api-keys",ChatGPT:"https://platform.openai.com/api-keys",Claude:"https://platform.claude.com/settings/keys",DeepSeek:"https://platform.deepseek.com/api_keys",Grok:"https://console.x.ai"};
+const PAID=["ChatGPT","Claude","DeepSeek","Grok"],picked=()=>document.querySelector("#provider input:checked")?.value||"Google";
+const NOTE={ChatGPT:"This costs money: you need API credit, and a ChatGPT Plus subscription doesn't include it. A low-cost model is added unless you type a name.",Claude:"This costs money: you need API credit. A low-cost model is added unless you type a name.",DeepSeek:"This costs money: you need API credit.",Grok:"This costs money: you need API credit. Grok is from xAI, not the same as Groq.",Mistral:"Free plan, no card needed when last checked.",OpenRouter:"One key opens many free models, but only 50 free requests a day in total.",NVIDIA:"Free to try. Has open models from many companies."};
 let T={agents:[],providers:[]};
 async function team(first){
   if(HOSTED){const k=keys();T={agents:mine().filter(a=>k[a.from]).map(a=>({...a,on:!a.off})),providers:Object.keys(LINKS).map(n=>({name:n,key:!!k[n]}))}}
@@ -1106,19 +1245,20 @@ async function team(first){
   const on=T.agents.filter(a=>a.on);if(T.error)fail(Error(T.error));
   $("toggle").textContent=`Models (${on.length})`;
   $("agents").innerHTML=T.agents.map(a=>`<li><label title="${esc(a.model)}"><input type="checkbox" data-n="${esc(a.name)}"${a.on?" checked":""}>${esc(a.name)}<small>${esc(a.from)}</small></label></li>`).join("");
-  if(first)$("provider").innerHTML=T.providers.map(p=>`<option>${p.name}</option>`).join("");
+  const now=picked(),chip=p=>`<label><input type="radio" name="provider" value="${p.name}"${p.name==now?" checked":""}><span${p.key?' class="has"':""}>${p.name}</span></label>`,row=(t,f)=>`<div><b>${t}</b>${T.providers.filter(f).map(chip).join("")}</div>`;
+  $("provider").innerHTML=row("Free plans",p=>!PAID.includes(p.name))+row("Paid",p=>PAID.includes(p.name));
   if(!S.done&&!S.running&&!S.t)reset(on.map(a=>a.name));hint();
 }
-function hint(){const p=$("provider").value,has=T.providers.find(x=>x.name==p)?.key;
+function hint(){const p=picked(),has=T.providers.find(x=>x.name==p)?.key;
   $("key").placeholder=has?"Key already saved. Leave empty to use it":"Paste your "+p+" key";
-  $("hint").innerHTML=(has?"":`<a href="${LINKS[p]||"#"}" target="_blank" rel="noopener noreferrer">Get a ${p} key</a>. ${NOTE[p]||""} `)+(HOSTED?"Your key is saved in this browser only. It is sent through this site to "+p+" when you run a task, and the site doesn't store it. Don't use a shared computer. "+(has?'<button type="button" class="text" id="forget">Remove this key</button>':""):"The key is saved only in the .env file on this computer.");
+  $("hint").innerHTML=(has?"":`<a href="${LINKS[p]||"#"}" target="_blank" rel="noopener noreferrer">Get a ${p} key</a>. `)+(has&&!PAID.includes(p)?"":(NOTE[p]||"")+" ")+(HOSTED?"Your key is saved in this browser only. It is sent through this site to "+p+" when you run a task, and the site doesn't store it. Don't use a shared computer. "+(has?'<button type="button" class="text" id="forget">Remove this key</button>':""):"The key is saved only in the .env file on this computer.");
   if($("forget"))$("forget").onclick=()=>{const k=keys();delete k[p];box.set("keys",k);team()}}
 function panel(on){$("models").hidden=!on;$("toggle").setAttribute("aria-expanded",on)}
 $("toggle").onclick=()=>panel($("models").hidden);
 $("provider").onchange=()=>{$("found").textContent="";hint()};
 $("agents").onchange=async e=>{const name=e.target.dataset.n,off=!e.target.checked;if(HOSTED)box.set("agents",mine().map(a=>a.name==name?{...a,off}:a));else try{await api("/models",{name,off})}catch(x){fail(x)}team()};
-$("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=$("provider").value;b.disabled=true;$("found").textContent="Testing models. This can take a few minutes.";
-  try{const key=$("key").value.trim()||(HOSTED?keys()[provider]||"":"");const d=await api("/models",HOSTED?{provider,key,agents:mine().map(({name,model})=>({name,model}))}:{provider,key});$("key").value="";
+$("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=picked(),model=$("wanted").value.trim();b.disabled=true;$("found").textContent="Testing models. This can take a few minutes.";
+  try{const key=$("key").value.trim()||(HOSTED?keys()[provider]||"":"");const d=await api("/models",HOSTED?{provider,key,model,agents:mine().map(({name,model})=>({name,model}))}:{provider,key,model});$("key").value=$("wanted").value="";
     if(HOSTED){box.set("keys",{...keys(),[provider]:key});box.set("agents",[...mine(),...d.entries.map(a=>({name:a.name,model:a.model,from:provider}))])}
     $("found").textContent=(d.added.length?"Added "+d.added.join(" and ")+".":"No new models passed the test.")+(d.notes.length?" Not added: "+d.notes.join("; ")+".":"")}
   catch(x){$("found").textContent=x instanceof TypeError?"Can't connect. Try again.":x.message}
@@ -1126,14 +1266,14 @@ $("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=$("pro
 $("form").onsubmit=e=>{e.preventDefault();run(false)};$("demo").onclick=()=>run(true);
 $("stop").onclick=()=>{$("stop").disabled=true;if(HOSTED)live?.abort();else api("/stop",{task:""}).catch(fail)};
 $("all").onclick=()=>filter("");
-const follow=q=>{if(!q)return $("ask").focus();run(S.demo,q);$("now").scrollIntoView({behavior:"smooth",block:"start"})};
+const follow=q=>{if(!q)return $("ask").focus();run(S.demo,q);$("stage").scrollIntoView({behavior:"smooth",block:"center"})};
 $("follow").onsubmit=e=>{e.preventDefault();follow($("ask").value.trim())};
 $("ideas").onclick=e=>{const b=e.target.closest("button");if(b)follow(b.textContent)};
 $("copy").onclick=()=>navigator.clipboard.writeText(S.final).then(()=>$("copy").textContent="Copied");
 $("runs").onclick=e=>{const b=e.target.closest("button");if(b)openRun(b.dataset.id,b.dataset.play)};
 $("task").onkeydown=e=>{if(e.key=="Enter"&&(e.metaKey||e.ctrlKey)&&!$("go").disabled)run(false)};
 addEventListener("resize",()=>draw());
-(async()=>{reset();await team(true);runs();if(!HOSTED)poll()})();
+(async()=>{Stage.start();reset();await team(true);runs();if(!HOSTED)poll()})();
 </script>
 </body>
 </html>"""
@@ -1171,7 +1311,8 @@ def check_team(data):
             raise ValueError("One of the models or keys is not valid. Check them under Models.")
         base, env = PROVIDERS[maker]
         keys[env] = key
-        agents.append({"name": name, "model": model, "base_url": base, "key_env": env})
+        agents.append({"name": name, "model": model, "base_url": base, "key_env": env,
+                       "token_param": token_param(maker)})
     if len({a["name"] for a in agents}) != len(agents):
         raise ValueError("Two models have the same name.")
     return agents, keys
@@ -1243,7 +1384,7 @@ def hosted(environ, start_response):
             if data.get("provider") not in PROVIDERS or not re.fullmatch(r"[\w.:-]{10,300}", key):
                 raise ValueError("That doesn't look like a key. Copy it again without spaces.")
             have = [{"name": str(a["name"]), "model": str(a["model"])} for a in data["agents"][:40]]
-            result = find_models(data["provider"], key, have)
+            result = find_models(data["provider"], key, have, wanted_model(data))
             return answer("400 Bad Request" if "error" in result else "200 OK", result)
         task, demo = str(data.get("task") or "").strip()[:8000], bool(data.get("demo"))
         thread = clean_thread(data.get("thread"))

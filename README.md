@@ -4,11 +4,11 @@
 
 [Try it live](https://llm-swarm.vercel.app). The demo is free and needs no key.
 
-Give Swarm a task and several language models, such as Gemini and GPT-OSS, each pitch a plan. They vote for a leader without knowing whose plan is whose. The leader splits up the work, the others do it, and the result gets checked before you see it. You watch all of it live.
+Give Swarm a task and several language models, such as Gemini and GPT-OSS, each pitch a plan. They vote for a leader without knowing whose plan is whose. The leader splits up the work, the others do it, and the result gets checked before you see it. You watch the vote and the work as they happen, and you can replay both.
 
-![Four demo agents on a timeline. Each row shows when one agent pitched, voted, worked or checked, with the elected leader at the top.](docs/demo.png)
+![Demo agents as points of light. Beams carry each vote, the lowest scores go dark, and the winner turns gold and moves to the centre.](docs/vote.gif)
 
-*The free demo. Each row is one agent, and the leader is at the top. Demo agents give placeholder answers.*
+*A vote in the free demo. Demo agents give placeholder answers.*
 
 ## How it works
 
@@ -72,7 +72,7 @@ python3 swarm_web.py
 
 The page opens in your browser. To use real models, open **Models**, choose a provider, paste your API key and press **Find models**. Swarm tests each model with a small question before adding it. You need at least two models.
 
-It works with Google, Groq, Mistral, OpenRouter and NVIDIA. You can also copy `.env.example` to `.env` and add your keys there.
+Free plans: Google, Groq, Mistral, OpenRouter and NVIDIA. Paid: ChatGPT, Claude, DeepSeek and Grok, which need API credit. For these, Swarm adds one low-cost model unless you type a model name. You can also copy `.env.example` to `.env` and add your keys there.
 
 To run it in the terminal without the page, using a simpler vote:
 
