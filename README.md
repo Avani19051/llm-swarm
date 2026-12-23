@@ -99,7 +99,7 @@ python3 -m unittest discover -s tests -t .
 | Failover | A failed worker's subtask moves to another model, and subtasks run in order of what they depend on |
 | Budget | A run stops at its call limit |
 
-GitHub Actions runs them on Python 3.9 and 3.13 on every push.
+GitHub Actions runs them on Python 3.10 and 3.13 on every push.
 
 ## Does the team beat one model?
 
