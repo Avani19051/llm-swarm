@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # No packages to install: Swarm uses only the standard library.
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: Team vs single model, demo run
+        run: python eval/compare.py --demo --only emi,tank
