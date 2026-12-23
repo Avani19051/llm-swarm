@@ -1,5 +1,7 @@
 # Swarm
 
+[![tests](https://github.com/Avani19051/llm-swarm/actions/workflows/tests.yml/badge.svg)](https://github.com/Avani19051/llm-swarm/actions/workflows/tests.yml)
+
 **AI models that elect their own leader and work on a task as a team.**
 
 [Try it live](https://llm-swarm.vercel.app). The demo is free and needs no key.
@@ -81,6 +83,36 @@ python3 swarm.py --demo "Plan a hackathon"
 python3 swarm.py "Your task"
 ```
 
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -t .
+```
+
+46 tests, no API calls and nothing to install. They cover the parts that are easy to get wrong:
+
+| Area | What the tests check |
+|---|---|
+| Calculator | Sums, named results, commas, ₹ and ×, yes/no checks, and that code such as `__import__('os')` is refused, never run |
+| Vote | Every judge shares out exactly 10 points, a harsh and a generous judge with the same view count the same, and nobody sees or scores their own pitch |
+| Planning | Plans with unknown workers, a single subtask or a step that depends on a later one are sent back |
+| Failover | A failed worker's subtask moves to another model, and subtasks run in order of what they depend on |
+| Budget | A run stops at its call limit |
+
+GitHub Actions runs them on Python 3.9 and 3.13 on every push.
+
+## Does the team beat one model?
+
+`eval/compare.py` answers this. It gives 20 tasks with one right number each (loan EMIs, break-even, mixtures, average speed and other multi-step problems with traps) to the full team and to a single model with the same calculator, then scores both against answers worked out in Python.
+
+```bash
+python3 eval/compare.py --demo               # check it works, no keys
+python3 eval/compare.py                      # real run with your .env keys
+python3 eval/compare.py --only emi,tank      # a few tasks at a time on free plans
+```
+
+It writes `eval/results.md`: right answers, API calls and seconds per task for each side.
+
 ## Put your own copy on Vercel
 
 Import the repository on Vercel and press **Deploy**. There are no settings or keys to add. Vercel stops a run after 5 minutes.
@@ -95,7 +127,7 @@ Import the repository on Vercel and press **Deploy**. There are no settings or k
 
 - The models can't search the web. Check facts, figures and sources before you use them.
 - The vote chooses a coordinator. It doesn't prove the answer is right, and models can share the same mistake.
-- I haven't yet measured whether a team gives better answers than one model on its own.
+- `eval/compare.py` measures whether the team beats one model, but only on tasks with a single right number. Open-ended tasks such as plans are harder to score.
 - Free API plans have limits, so models are sometimes busy.
 
 ## Files
@@ -108,12 +140,15 @@ Import the repository on Vercel and press **Deploy**. There are no settings or k
 | `pick_models.py` | Lets you choose models in the terminal |
 | `agents.json` | The list of models |
 | `api/index.py`, `vercel.json` | Settings for Vercel |
+| `tests/` | Unit tests, no API calls |
+| `eval/` | Team vs single model: 20 scored tasks and the script that runs them |
 
 Built with the Python standard library and plain HTML, CSS and JavaScript.
 
 ## What's next
 
-- Compare the team with a single model on the same set of tasks
+- Run the comparison on more models and publish the results
+- Score open-ended tasks, not only ones with a single right number
 - Let models search the web and link to their sources
 
 ---
