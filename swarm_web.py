@@ -490,6 +490,8 @@ def find_models(provider, key, agents, wanted=""):
     begin = time.time()
     if not key:
         return {"error": f"Paste your {provider} key first."}
+    if wanted.lower() == provider.lower():
+        wanted = ""  # the company's name, not a model
     refused = {"error": f"{provider} did not accept this key. Copy it again and check that nothing is missing."}
     have = {a["model"].removeprefix("models/") for a in agents}
     if wanted in have:
@@ -514,7 +516,7 @@ def find_models(provider, key, agents, wanted=""):
     added, notes, makers = [], [], set()
     for model in ids:
         maker = model.split("/")[0] if "/" in model and provider != "Groq" else model
-        if len(added) == (1 if provider in PAID else 2) or len(notes) == 8 or time.time() - begin > 200:
+        if len(added) == (1 if provider in PAID else 2) or len(notes) == 8 or time.time() - begin > 60:
             break
         if maker in makers:
             continue
@@ -522,7 +524,7 @@ def find_models(provider, key, agents, wanted=""):
         reply, status, error = fetch(base + "/chat/completions", key, {
             "model": model, token_param(provider): 3000, "messages": [{"role": "user", "content":
             'A pen costs 12 rupees and a book costs 40. What do 3 pens and 1 book cost? '
-            'Reply only with JSON: {"total": <number>}'}]})
+            'Reply only with JSON: {"total": <number>}'}]}, timeout=25)
         if status == 401 or status == 400 and re.search(r"api key", error, re.I):
             return refused
         if status in (400, 402, 403, 429) and re.search(r"insufficient|credit|billing|balance", error, re.I):
@@ -914,7 +916,7 @@ __COUNTER__</head>
 <button class="main" id="go">Run</button></div>
 </form>
 <section id="models" hidden><h2>Models</h2><ul id="agents"></ul>
-<form id="add"><div id="provider" role="radiogroup" aria-label="Provider"></div><input type="password" id="key" autocomplete="off" aria-label="API key"><input type="text" id="wanted" maxlength="120" autocomplete="off" spellcheck="false" aria-label="Model name, optional" placeholder="Model name (optional)"><button class="line" id="find">Find models</button></form>
+<form id="add"><div id="provider" role="radiogroup" aria-label="Provider"></div><input type="password" id="key" autocomplete="off" aria-label="API key"><input type="text" id="wanted" maxlength="120" autocomplete="off" spellcheck="false" aria-label="Model name, optional" placeholder="Exact model name (optional)"><button class="line" id="find">Find models</button></form>
 <p id="hint"></p><p id="found" role="status"></p></section>
 <p class="msg" id="msg" role="alert" hidden></p>
 <p id="now" class="sr" aria-live="polite"></p>
@@ -1068,7 +1070,7 @@ async function api(path,body){
   const d=await r.json().catch(()=>({error:"The site did not answer properly. Try again."}));if(!r.ok)throw Error(d.error);return d;
 }
 function fail(e){$("msg").textContent=e instanceof TypeError?(HOSTED?"Can't reach the site. Check your connection and try again.":"The swarm isn't running. Start it again in Terminal, then reload this page."):e.message;$("msg").hidden=false}
-function busyUI(on){$("go").disabled=$("demo").disabled=$("find").disabled=$("askgo").disabled=on;$("ideas").inert=on;$("stop").hidden=!on;if(!on)$("stop").disabled=false}
+function busyUI(on){$("go").disabled=$("demo").disabled=$("askgo").disabled=on;$("find").disabled=on||testing;$("ideas").inert=on;$("stop").hidden=!on;if(!on)$("stop").disabled=false}
 setInterval(()=>{if(S.running){S.t+=.25;draw()}},250);
 
 /* The stage: every model is a light. Votes travel between them, and the lowest scores go dark
@@ -1255,14 +1257,16 @@ function hint(){const p=picked(),has=T.providers.find(x=>x.name==p)?.key;
   if($("forget"))$("forget").onclick=()=>{const k=keys();delete k[p];box.set("keys",k);team()}}
 function panel(on){$("models").hidden=!on;$("toggle").setAttribute("aria-expanded",on)}
 $("toggle").onclick=()=>panel($("models").hidden);
-$("provider").onchange=()=>{$("found").textContent="";hint()};
+let testing="";
+$("provider").onchange=()=>{if(!testing)$("found").textContent="";hint()};
 $("agents").onchange=async e=>{const name=e.target.dataset.n,off=!e.target.checked;if(HOSTED)box.set("agents",mine().map(a=>a.name==name?{...a,off}:a));else try{await api("/models",{name,off})}catch(x){fail(x)}team()};
-$("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=picked(),model=$("wanted").value.trim();b.disabled=true;$("found").textContent="Testing models. This can take a few minutes.";
-  try{const key=$("key").value.trim()||(HOSTED?keys()[provider]||"":"");const d=await api("/models",HOSTED?{provider,key,model,agents:mine().map(({name,model})=>({name,model}))}:{provider,key,model});$("key").value=$("wanted").value="";
+$("add").onsubmit=async e=>{e.preventDefault();const b=$("find"),provider=picked(),model=$("wanted").value.trim();
+  const typed=$("key").value.trim();testing=provider;b.disabled=true;b.textContent="Testing";$("found").textContent=`Testing ${provider} models. This takes up to a minute and a half. You can add the next key when it's done.`;
+  try{const key=typed||(HOSTED?keys()[provider]||"":"");const d=await api("/models",HOSTED?{provider,key,model,agents:mine().map(({name,model})=>({name,model}))}:{provider,key,model});if($("key").value.trim()==typed)$("key").value=$("wanted").value="";
     if(HOSTED){box.set("keys",{...keys(),[provider]:key});box.set("agents",[...mine(),...d.entries.map(a=>({name:a.name,model:a.model,from:provider}))])}
-    $("found").textContent=(d.added.length?"Added "+d.added.join(" and ")+".":"No new models passed the test.")+(d.notes.length?" Not added: "+d.notes.join("; ")+".":"")}
+    $("found").textContent=provider+": "+(d.added.length?"added "+d.added.join(" and ")+".":"no new models passed the test.")+(d.notes.length?" Not added: "+d.notes.join("; ")+".":"")}
   catch(x){$("found").textContent=x instanceof TypeError?"Can't connect. Try again.":x.message}
-  b.disabled=false;team()};
+  testing="";b.textContent="Find models";b.disabled=S.running;team()};
 $("form").onsubmit=e=>{e.preventDefault();run(false)};$("demo").onclick=()=>run(true);
 $("stop").onclick=()=>{$("stop").disabled=true;if(HOSTED)live?.abort();else api("/stop",{task:""}).catch(fail)};
 $("all").onclick=()=>filter("");
